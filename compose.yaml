@@ -159,6 +159,43 @@ services:
   # database in this project's .env. Every value below is therefore passed
   # explicitly, and our own knobs stay under the `LANGFUSE_` prefix.
   # ---------------------------------------------------------------------------
+  langfuse-env-check:
+    # Runtime guard for the `tracing` profile: Compose evaluates `${VAR:?...}`
+    # across the entire file even when a service's profile is inactive, which
+    # would block `docker compose up -d postgres redis` on a clean clone.
+    # Reuses `redis:7-alpine` (already pulled by this stack) so validating the
+    # five required secrets needs no extra image and leaves Langfuse's own
+    # upstream entrypoints untouched.
+    image: redis:7-alpine
+    profiles: ["tracing"]
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        missing=0
+        check_var() {
+          eval "val=\$$$$1"
+          if [ -z "$$(printf '%s' "$$val" | tr -d '[:space:]')" ]; then
+            if [ "$$missing" -eq 0 ]; then
+              echo "Missing required Langfuse variables in .env for --profile tracing:" >&2
+            fi
+            printf '  - %s (%s)\n' "$$1" "$$2" >&2
+            missing=1
+          fi
+        }
+        check_var LANGFUSE_NEXTAUTH_SECRET "openssl rand -hex 32"
+        check_var LANGFUSE_SALT "openssl rand -hex 32"
+        check_var LANGFUSE_ENCRYPTION_KEY "openssl rand -hex 32"
+        check_var LANGFUSE_PUBLIC_KEY "any non-empty key, e.g. pk-lf-..."
+        check_var LANGFUSE_SECRET_KEY "any non-empty key, e.g. sk-lf-..."
+        exit "$$missing"
+    environment:
+      LANGFUSE_NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-}
+      LANGFUSE_SALT: ${LANGFUSE_SALT:-}
+      LANGFUSE_ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+
   clickhouse:
     # Langfuse's trace store. Pinned to the minor Langfuse tests against, for the
     # same reason postgres and redis are pinned above.
@@ -166,6 +203,9 @@ services:
     profiles: ["tracing"]
     restart: unless-stopped
     user: "101:101"
+    depends_on:
+      langfuse-env-check:
+        condition: service_completed_successfully
     environment:
       CLICKHOUSE_DB: default
       CLICKHOUSE_USER: clickhouse
@@ -187,6 +227,9 @@ services:
     image: minio/minio:RELEASE.2025-09-07T16-13-09Z
     profiles: ["tracing"]
     restart: unless-stopped
+    depends_on:
+      langfuse-env-check:
+        condition: service_completed_successfully
     entrypoint: sh
     command: -c 'mkdir -p /data/langfuse && minio server --address ":9000" /data'
     environment:
@@ -205,6 +248,8 @@ services:
     profiles: ["tracing"]
     restart: unless-stopped
     depends_on:
+      langfuse-env-check:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -240,8 +285,8 @@ services:
       LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
       LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
       NEXTAUTH_URL: http://localhost:${LANGFUSE_PORT:-3000}
-      SALT: ${LANGFUSE_SALT:?set LANGFUSE_SALT in .env -- openssl rand -hex 32}
-      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:?set LANGFUSE_ENCRYPTION_KEY in .env -- openssl rand -hex 32}
+      SALT: ${LANGFUSE_SALT:-}
+      ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-}
       # This is a local development stack; it phones nobody home.
       TELEMETRY_ENABLED: "false"
     healthcheck:
@@ -263,7 +308,7 @@ services:
       - ${LANGFUSE_PORT:-3000}:3000
     environment:
       <<: *langfuse-env
-      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:?set LANGFUSE_NEXTAUTH_SECRET in .env -- openssl rand -hex 32}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-}
       # Headless bootstrap: the project is created on first boot with exactly the
       # keys the application is already configured with, so `up -d` yields a
       # working tracer with no click-through in the UI.
@@ -271,8 +316,8 @@ services:
       LANGFUSE_INIT_ORG_NAME: Insurance Claims
       LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-claims-assessment}
       LANGFUSE_INIT_PROJECT_NAME: Claims Assessment
-      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?set LANGFUSE_PUBLIC_KEY in .env}
-      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?set LANGFUSE_SECRET_KEY in .env}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
       LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
       LANGFUSE_INIT_USER_NAME: Local Analyst
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}

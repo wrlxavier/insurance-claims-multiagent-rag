@@ -44,10 +44,11 @@ class ObservabilitySettings(BaseSettings):
     # Langfuse Cloud: this project ships the server it traces to, so the default
     # is the one `docker compose --profile tracing up -d` brings up.
     langfuse_host: str = Field(alias="LANGFUSE_HOST", default="http://localhost:3000")
-    # [M5-07] the off switch. Separate from the keys so tracing can be disabled
-    # without deleting credentials -- which is what makes "the service runs
-    # without it" testable rather than merely claimed.
-    tracing_enabled: bool = Field(alias="TRACING_ENABLED", default=True)
+    # [M5-07] opt-in switch (default False, matching `.env.example`). Separate
+    # from the keys so tracing can be toggled without deleting credentials --
+    # which is what makes "the service runs without it" testable rather than
+    # merely claimed.
+    tracing_enabled: bool = Field(alias="TRACING_ENABLED", default=False)
 
     @property
     def tracing_active(self) -> bool:
@@ -298,9 +299,9 @@ class LlmSettings(BaseSettings):
 
     # [M5-08 Appendix] the optional runtime prompt-injection classifier -- the
     # off switch, separate from the model choice, mirrors
-    # ObservabilitySettings.tracing_enabled: opt-in (default False, unlike
-    # tracing's default-on) because this is an advisory defense-in-depth
-    # layer, not the containment this project actually relies on ([M5-08]).
+    # ObservabilitySettings.tracing_enabled: opt-in (default False) because
+    # this is an advisory defense-in-depth layer, not the containment this
+    # project actually relies on ([M5-08]).
     # See infrastructure.graph.context.InjectionClassifierPort.
     prompt_injection_classifier_enabled: bool = Field(
         alias="PROMPT_INJECTION_CLASSIFIER_ENABLED", default=False

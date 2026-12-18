@@ -43,7 +43,10 @@ from contextlib import (
     nullcontext,
     suppress,
 )
+from http.client import HTTPException
 from typing import TYPE_CHECKING, Protocol
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
 from langfuse import Langfuse, propagate_attributes
 from langfuse.api.commons.types.pricing_tier_input import PricingTierInput
@@ -70,6 +73,10 @@ _MODEL_PAGE_SIZE = 100
 # Stand-in trace id used once, at startup, to learn the shape of a trace URL --
 # see `_resolve_trace_url_template`.
 _TRACE_ID_PLACEHOLDER = "0" * 32
+
+# Short timeout for the startup health probe so an unreachable Langfuse server
+# fails fast instead of blocking on sequential SDK and OTLP timeouts.
+_REACHABILITY_TIMEOUT_SECONDS = 2.0
 
 
 class RunTracer(Protocol):
@@ -322,6 +329,18 @@ def build_tracer(
         )
         return NO_TRACING
 
+    if span_exporter is None and not _is_langfuse_reachable(
+        observability.langfuse_host
+    ):
+        logger.warning(
+            "tracing.host_unreachable",
+            extra={
+                "langfuse_host": observability.langfuse_host,
+                "timeout_seconds": _REACHABILITY_TIMEOUT_SECONDS,
+            },
+        )
+        return NO_TRACING
+
     try:
         client = Langfuse(
             public_key=observability.langfuse_public_key,
@@ -343,6 +362,28 @@ def build_tracer(
     )
 
 
+def _is_langfuse_reachable(
+    base_url: str, *, timeout_seconds: float = _REACHABILITY_TIMEOUT_SECONDS
+) -> bool:
+    """Return whether ``base_url`` answers ``/api/public/health`` quickly.
+
+    Fails fast before ``Langfuse(...)`` is constructed so an unreachable host
+    does not trigger sequential startup timeouts during price registration and
+    trace-URL lookup or leave an OTLP exporter retrying in the background.
+    """
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    health_url = f"{base_url.rstrip('/')}/api/public/health"
+    request = Request(health_url, method="GET")
+    try:
+        with urlopen(request, timeout=timeout_seconds) as response:
+            status: object = response.status
+            return isinstance(status, int) and 200 <= status < 300
+    except (OSError, HTTPException, ValueError):
+        return False
+
+
 def _resolve_trace_url_template(client: Langfuse) -> str | None:
     """Learn the trace-URL shape once, so every run can format one for free.
 
@@ -362,20 +403,23 @@ def model_price_definitions(llm: LlmSettings) -> list[tuple[str, float, float]]:
     """``(model name, USD per input token, USD per output token)`` for both models.
 
     Split out from the upsert so the arithmetic -- the only part that can be
-    wrong without a server to tell you -- is directly testable.
+    wrong without a server to tell you -- is directly testable. When both
+    settings name the same model, the reasoning price wins (last write),
+    matching ``per_token_rates`` and avoiding a duplicate upsert.
     """
-    return [
-        (
+    by_name: dict[str, tuple[str, float, float]] = {
+        llm.llm_model_fast: (
             llm.llm_model_fast,
             llm.llm_fast_input_cost_per_1m_tokens_usd / _TOKENS_PER_PRICE_UNIT,
             llm.llm_fast_output_cost_per_1m_tokens_usd / _TOKENS_PER_PRICE_UNIT,
         ),
-        (
+        llm.llm_model_reasoning: (
             llm.llm_model_reasoning,
             llm.llm_reasoning_input_cost_per_1m_tokens_usd / _TOKENS_PER_PRICE_UNIT,
             llm.llm_reasoning_output_cost_per_1m_tokens_usd / _TOKENS_PER_PRICE_UNIT,
         ),
-    ]
+    }
+    return list(by_name.values())
 
 
 def register_model_prices(client: Langfuse, llm: LlmSettings) -> None:
