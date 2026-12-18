@@ -8,7 +8,18 @@ from scripts.fetch_corpus_artifacts import (
     read_expected_checksum,
     verify_checksum,
 )
-from scripts.package_corpus_artifacts import build_archive, write_checksum
+from scripts.package_corpus_artifacts import SOURCE_PATHS, build_archive, write_checksum
+
+
+@pytest.mark.unit
+def test_source_paths_include_build_and_clause_trees() -> None:
+    assert SOURCE_PATHS == (
+        Path("build"),
+        Path("data/cache/clause_trees"),
+        Path("data/cache/llm_classification/cache.jsonl"),
+        Path("data/cache/boundary_escalation/cache.jsonl"),
+        Path("eval/temp/sample_validations"),
+    )
 
 
 @pytest.mark.unit
@@ -36,12 +47,20 @@ def test_build_archive_and_checksum_round_trip_through_fetch_verification(
     (build_dir / "manifest.json").write_text(
         '{"total_clause_count": 4925}', encoding="utf-8"
     )
+    (build_dir / "chunks.jsonl").write_text('{"chunk_id": "c1"}\n', encoding="utf-8")
+    (build_dir / "chunks.parquet").write_bytes(b"parquet-bytes")
+    (build_dir / "chunks_manifest.json").write_text(
+        '{"total_chunk_count": 4540}', encoding="utf-8"
+    )
+    clause_trees_dir = Path("data/cache/clause_trees")
+    clause_trees_dir.mkdir(parents=True)
+    (clause_trees_dir / "1__22a706ae67234e9f.parquet").write_bytes(b"tree-bytes")
     cache_file = Path("cache.jsonl")
     cache_file.write_text('{"key": "value"}\n', encoding="utf-8")
 
     archive_path = Path("dist") / "corpus-artifacts.tar.gz"
     checksum_path = Path("dist") / "corpus-artifacts.sha256"
-    build_archive((build_dir, cache_file), archive_path)
+    build_archive((build_dir, clause_trees_dir, cache_file), archive_path)
     write_checksum(archive_path, checksum_path)
 
     expected_sha256 = read_expected_checksum(checksum_path)
@@ -53,7 +72,21 @@ def test_build_archive_and_checksum_round_trip_through_fetch_verification(
     assert (dest_dir / "build" / "manifest.json").read_text(
         encoding="utf-8"
     ) == '{"total_clause_count": 4925}'
+    assert (dest_dir / "build" / "chunks.jsonl").read_text(
+        encoding="utf-8"
+    ) == '{"chunk_id": "c1"}\n'
+    assert (dest_dir / "build" / "chunks.parquet").read_bytes() == b"parquet-bytes"
+    assert (dest_dir / "build" / "chunks_manifest.json").read_text(
+        encoding="utf-8"
+    ) == '{"total_chunk_count": 4540}'
+    assert (
+        dest_dir / "data" / "cache" / "clause_trees" / "1__22a706ae67234e9f.parquet"
+    ).read_bytes() == b"tree-bytes"
     assert (dest_dir / "cache.jsonl").read_text(
         encoding="utf-8"
     ) == '{"key": "value"}\n'
     assert "build/manifest.json" in members
+    assert "build/chunks.jsonl" in members
+    assert "build/chunks.parquet" in members
+    assert "build/chunks_manifest.json" in members
+    assert "data/cache/clause_trees/1__22a706ae67234e9f.parquet" in members
