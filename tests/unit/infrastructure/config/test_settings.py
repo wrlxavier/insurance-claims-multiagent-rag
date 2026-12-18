@@ -165,6 +165,18 @@ def test_langfuse_secret_key_is_redacted_from_repr_and_str() -> None:
 
 
 @pytest.mark.unit
+def test_tracing_defaults_to_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TRACING_ENABLED", raising=False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+
+    settings = ObservabilitySettings(_env_file=None)
+
+    assert settings.tracing_enabled is False
+    assert settings.tracing_active is False
+
+
+@pytest.mark.unit
 def test_sqlalchemy_database_url_still_encodes_the_real_password() -> None:
     settings = DatabaseSettings(
         DATABASE_HOST="localhost",

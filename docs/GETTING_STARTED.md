@@ -362,13 +362,17 @@ worker | grep <id>` follows one claim end to end. See
 
 ## 9. Optional components
 
-**Tracing (self-hosted Langfuse).** Set the three secrets in `.env`
-(`openssl rand -hex 32` each): `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`,
-`LANGFUSE_ENCRYPTION_KEY`. Then `docker compose --profile tracing up -d` adds
-`langfuse-web` / `langfuse-worker` / `clickhouse` / `minio` and opens the UI on
-`http://localhost:3000`. The project is seeded with the `LANGFUSE_*_KEY` values
-already in `.env`, so there is no key-copying step. Reading a trace, and a worked
-example of diagnosing a wrong verdict, are in [`OBSERVABILITY.md`](OBSERVABILITY.md).
+**Tracing (self-hosted Langfuse).** Off by default (`TRACING_ENABLED=false`).
+To enable it, set `TRACING_ENABLED=true`, the three secrets
+(`openssl rand -hex 32` each: `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`,
+`LANGFUSE_ENCRYPTION_KEY`), and a non-empty `LANGFUSE_PUBLIC_KEY` /
+`LANGFUSE_SECRET_KEY` pair in `.env`. Then
+`docker compose --profile tracing up -d` adds `langfuse-web` / `langfuse-worker` /
+`clickhouse` / `minio` (after `langfuse-env-check` validates those five values)
+and opens the UI on `http://localhost:3000`. The project is seeded with the
+`LANGFUSE_*_KEY` values already in `.env`, so there is no key-copying step.
+Reading a trace, and a worked example of diagnosing a wrong verdict, are in
+[`OBSERVABILITY.md`](OBSERVABILITY.md).
 
 **Prompt-injection classifier.** An advisory-only runtime classifier, **off by
 default**. On this project's Portuguese corpus it is *not* recommended — the

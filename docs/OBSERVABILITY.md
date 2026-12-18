@@ -46,15 +46,15 @@ and the `(state, runtime) -> dict` convention are untouched by this issue.
   importing `graph`).
 - `app/src/infrastructure/bootstrap.py` — one client per process, shut down with
   the engine.
-- `compose.yaml` — the `tracing` profile: `langfuse-web`, `langfuse-worker`,
-  `clickhouse`, `minio`.
+- `compose.yaml` — the `tracing` profile: `langfuse-env-check`, `langfuse-web`,
+  `langfuse-worker`, `clickhouse`, `minio`.
 - `docker/postgres/initdb/02-create-langfuse-database.sql` — Langfuse's database
   on the existing Postgres.
 
 ## Bring-up
 
 ```bash
-cp .env.example .env                       # then fill the five values listed below
+cp .env.example .env                       # fill the five values below and set TRACING_ENABLED=true
 docker compose --profile tracing up -d     # postgres + redis + the 4 langfuse services
 make migrate && make setup-checkpointer
 make serve                                 # one shell
@@ -64,9 +64,11 @@ make worker                                # another
 Open <http://localhost:3000> and sign in with `LANGFUSE_INIT_USER_EMAIL` /
 `LANGFUSE_INIT_USER_PASSWORD`.
 
-**Five `.env` values have no safe default**, and the `tracing` profile refuses to
-start without them — each with an error naming the variable, so you find out at
-`up`, not at the first missing trace:
+**Five `.env` values have no safe default.** Compose leaves them optional
+during parsing (`${VAR:-}`) so `docker compose up -d postgres redis` works on a
+clean clone without them, while the `tracing` profile's `langfuse-env-check`
+init service refuses to start without all five — printing each missing
+variable, so you find out at `up`, not at the first missing trace:
 
 ```bash
 openssl rand -hex 32   # LANGFUSE_NEXTAUTH_SECRET
@@ -81,9 +83,10 @@ as `LANGFUSE_INIT_PROJECT_PUBLIC_KEY` / `_SECRET_KEY`, so on a fresh volume the
 project is created holding exactly the keys the application is already
 configured with. There is no key-copying step and no click-through.
 
-Leaving the pair empty is the supported "no tracing" state, and it is what
-`.env.example` ships: `docker compose up -d` (no profile) then brings up
-postgres and redis exactly as before, and the service runs untraced.
+Leaving `TRACING_ENABLED=false` (and the pair empty) is the supported "no
+tracing" state, and it is what `.env.example` ships: `docker compose up -d` (no
+profile) then brings up postgres and redis exactly as before, and the service
+runs untraced.
 
 **On an existing Postgres volume**, `initdb` will not re-run, so create the
 database by hand once:
@@ -154,11 +157,14 @@ something observability is allowed to cost.
 TRACING_ENABLED=false      # or leave LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY empty
 ```
 
-`ObservabilitySettings.tracing_active` is the flag **and** both keys.
-Inactive, `build_tracer` returns `NullTracer` and no Langfuse client is
-constructed at all — no exporter thread, no network. The graph runs the
-identical code path; `GraphContext.tracer` is a null object, so nodes do not
-branch on whether tracing is on.
+`ObservabilitySettings.tracing_active` is the flag (default `false`) **and**
+both keys. Inactive, `build_tracer` returns `NullTracer` and no Langfuse client
+is constructed at all — no exporter thread, no network. Even when active,
+`build_tracer` first probes `LANGFUSE_HOST/api/public/health` with a short
+timeout (2 s) and degrades to `NullTracer` (`tracing.host_unreachable`) if the
+server cannot be reached, avoiding startup HTTP timeouts and background OTLP
+export retries. The graph runs the identical code path; `GraphContext.tracer` is
+a null object, so nodes do not branch on whether tracing is on.
 
 Tracing is also optional at the infrastructure layer: the langfuse services sit
 behind a Compose **profile**, so plain `docker compose up -d` is still exactly
