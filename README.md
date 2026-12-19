@@ -105,25 +105,37 @@ rationale, the deterministic/LLM boundary and a decision log are in
 ## Quickstart
 
 The full path — per-OS notes, `.env` details, container management and a worked
-API session — is [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md). The short
-version, from a clean clone, entirely through Docker Compose:
+API session — is [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
+
+**Host prerequisites (including for the Compose path):** Docker Engine 24+ with
+Compose v2, `git`, GNU `make`, [`uv`](https://docs.astral.sh/uv/), and Python
+3.12 (`make fetch-corpus-artifacts` and `make build-index` run on the host via
+`uv`). `tesseract-ocr` / `tesseract-ocr-por` are only needed if rebuilding from
+raw PDFs with `make parse`. Expect an **~9 GB Docker image** (PyTorch CUDA
+wheels, even on CPU-only hosts) plus **~1.2 GB** of model weights cached in the
+`hf_cache` volume.
+
+From a clean clone:
 
 ```bash
 cp .env.example .env
-# fill LLM_PROVIDER / LLM_BASE_URL / LLM_API_KEY / LLM_MODEL_FAST /
-# LLM_MODEL_REASONING (and the matching provider pins) — the rest of
-# .env.example's defaults already match the Compose services.
+# Set LLM_PROVIDER / LLM_API_KEY / LLM_MODEL_FAST / LLM_MODEL_REASONING
+# (plus LLM_BASE_URL for OpenRouter or another OpenAI-compatible gateway; leave
+# LLM_BASE_URL blank for direct OpenAI). Leave DATABASE_URL= blank for Compose.
+# Tracing ships off (TRACING_ENABLED=false); see docs/OBSERVABILITY.md to opt in.
 
 docker compose up -d postgres redis   # infra first
-make fetch-corpus-artifacts           # pre-processed corpus (~10 MB) — skips the LLM parse
-make build-index                      # chunks -> Postgres -> embeddings
-docker compose up -d --build          # migrate (once), then api + worker
+make fetch-corpus-artifacts           # pre-processed corpus (~10 MB, m1-artifacts-v2) — skips parse and build-chunks
+make build-index                      # loads chunks into Postgres -> embeddings
+docker compose up -d --build          # builds ~9 GB image, migrates (once), starts api + worker
 ```
 
 `make build-index`'s embedding step is a one-time ~41-minute local CPU pass
-($0 in API cost). `make fetch-demo-artifacts` in place of `fetch-corpus-artifacts`
-downloads a pre-computed cache so it replays in seconds instead — once the
-maintainer has published that release ([`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)).
+($0 in API cost; faster on GPU, with automatic OOM backoff — see
+[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)).
+`make fetch-demo-artifacts` in place of `fetch-corpus-artifacts` downloads a
+pre-computed cache (`m3-embedding-cache-v1`) so it replays in seconds instead —
+once the maintainer publishes that release (until then, it returns HTTP 404).
 
 ```bash
 curl -s -X POST localhost:8000/v1/assessments \

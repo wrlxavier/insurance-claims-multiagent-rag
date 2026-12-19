@@ -25,24 +25,38 @@ poll for the result, submit a decision, and read the audit trail.
 
 ## 2. Prerequisites
 
-**All platforms**
+**Host prerequisites (all paths, including Compose)**
 
 - **Docker Engine 24+ with Compose v2** (`docker compose`, not the legacy
   `docker-compose`). Docker Desktop includes both.
-- **git** and **GNU `make`**.
-- An **LLM API key** for an OpenAI-compatible endpoint (see §3). Nothing runs
-  without one.
+- **`git` and GNU `make`**.
+- **[`uv`](https://docs.astral.sh/uv/) and Python 3.12** — required on the host
+  even for the Compose path, because `make fetch-corpus-artifacts` and
+  `make build-index` run on the host via `uv run` (including the `embed` uv
+  group for `make embed-chunks`), as do the bare-metal dev loop and test suite.
+- An **LLM API key** for direct OpenAI or an OpenAI-compatible gateway (see
+  §3). Required for running assessments (and for `make parse` / uncached
+  classification).
 - **RAM:** `api` and each worker load the embedder and cross-encoder (~3.1 GB
   per process). The default `ASSESSMENT_WORKER_CONCURRENCY=1` keeps the Compose
   stack usable on a 16 GB RAM host; see §3 before raising it.
+- **Disk:** the built Docker image is **~9 GB** (mostly PyTorch CUDA wheels,
+  even on CPU-only hosts), plus **~1.2 GB** of Hugging Face model weights cached
+  in the `hf_cache` volume and **~10 MB** for the fetched corpus release.
+
+**Container runtime (bundled in `insurance-claims-assessment:local`)**
+
+The `migrate`, `api`, and `worker` containers already include Python 3.12, the
+locked dependencies (including the `embed` group), `curl`, and `procps`. The
+Tesseract binary is intentionally *not* installed in the image.
 
 **Linux** — Docker Engine from your distro or Docker's apt/yum repo; `make` from
 the distro package (`build-essential` / `make`).
 
 **macOS** — Docker Desktop (Apple Silicon and Intel both work; the image base is
 multi-arch). `make` ships with the Xcode Command Line Tools (`xcode-select
---install`). The built image is large (~9 GB, mostly PyTorch CUDA wheels that go
-unused on CPU) — make sure Docker Desktop's disk allocation has room.
+--install`). Make sure Docker Desktop's disk allocation has room for the ~9 GB
+image and ~1.2 GB `hf_cache` volume noted above.
 
 **Windows** — Docker Desktop with the **WSL2 backend**, and run every command
 from a **WSL2 shell** (e.g. Ubuntu), where `make` is available
@@ -50,9 +64,9 @@ from a **WSL2 shell** (e.g. Ubuntu), where `make` is available
 and bind-mount path translation is unreliable. Clone the repo *inside* the WSL2
 filesystem, not under `/mnt/c`, or the `./build` bind mount will be slow.
 
-**Only for `make parse` or the bare-metal dev loop** (not needed for the Compose
-path): [`uv`](https://docs.astral.sh/uv/), Python 3.12, and — for the two
-policy PDFs with no text layer — `tesseract-ocr` plus `tesseract-ocr-por`.
+**Only for `make parse` (rebuilding from raw PDFs without
+`make fetch-corpus-artifacts`):** `tesseract-ocr` plus `tesseract-ocr-por` (for
+the two policy PDFs with no text layer), and `LLM_*` credentials in `.env`.
 
 ---
 
@@ -63,15 +77,18 @@ cp .env.example .env
 ```
 
 `.env.example` is annotated in full. The defaults already match the bundled
-Compose services, so the only values you must supply are the LLM ones.
+Compose services **with tracing disabled** (`TRACING_ENABLED=false`), so for the
+default untraced stack the only values you must supply are the LLM ones. If you
+enable self-hosted Langfuse (`--profile tracing`), also fill the five required
+`LANGFUSE_*` values listed in §9.
 
 ### Must set
 
 | Key | What it is |
 | --- | --- |
-| `LLM_PROVIDER` | the client family — `openai` for any OpenAI-compatible gateway (OpenRouter, a local proxy, …) |
-| `LLM_BASE_URL` | the gateway base URL, e.g. `https://openrouter.ai/api/v1` |
-| `LLM_API_KEY` | your key for that gateway |
+| `LLM_PROVIDER` | the client family — `openai` for direct OpenAI or any OpenAI-compatible gateway (OpenRouter, a local proxy, …) |
+| `LLM_BASE_URL` | **required for OpenRouter / custom gateways** (e.g. `https://openrouter.ai/api/v1`); **optional for direct OpenAI** (leave blank to use the SDK default) |
+| `LLM_API_KEY` | your key for that provider or gateway |
 | `LLM_MODEL_FAST` | the fast model — intake, clarification, consistency, the recommendation prose |
 | `LLM_MODEL_REASONING` | the reasoning model — the compatibility verdict |
 
@@ -95,7 +112,19 @@ and Langfuse traces to be accurate, set
 model's own per-1M-token list price — these default to `0.0` (no cost
 reported) rather than guessing at a price validated for a different model.
 
-A concrete, known-good configuration (the one behind
+A concise **direct OpenAI** setup (leave `LLM_BASE_URL` blank, and do **not** set
+`LLM_*_PROVIDER_ORDER` / `LLM_*_ALLOW_FALLBACKS` — those emit OpenRouter's
+`extra_body.provider` field, which direct OpenAI may reject):
+
+```dotenv
+LLM_PROVIDER=openai
+LLM_BASE_URL=
+LLM_API_KEY=sk-...
+LLM_MODEL_FAST=<fast-model>
+LLM_MODEL_REASONING=<reasoning-model>
+```
+
+A concrete, known-good **OpenRouter** configuration (the one behind
 [`PERFORMANCE.md`](PERFORMANCE.md)) — reproduce it exactly, or use it as a
 template for your own model choice:
 
@@ -128,11 +157,14 @@ path.
 `DATABASE_HOST` / `DATABASE_PORT` / `DATABASE_USER` / `DATABASE_PASSWORD` /
 `DATABASE_NAME`, `REDIS_URL`, `TEST_DATABASE_URL` / `TEST_REDIS_URL`,
 `API_PORT` (`8000`), `LOG_FORMAT` (`json`; set `text` for readable local lines),
-`EMBEDDING_MODEL`, `RERANKER_MODEL`, and the `ASSESSMENT_*` queue knobs all have
-working defaults. Inside the Compose network the app reaches Postgres, Redis and
-Langfuse by service name, so `compose.yaml` overrides `DATABASE_HOST`,
-`REDIS_URL` and `LANGFUSE_HOST` for the containers automatically —
-[`DEPLOYMENT.md`](DEPLOYMENT.md) explains the split.
+`TRACING_ENABLED` (`false`) and the blank `LANGFUSE_*` keys (see §9 to opt in),
+`EMBEDDING_MODEL`, `RERANKER_MODEL`, `EMBEDDING_BATCH_SIZE` (`64`) /
+`EMBEDDING_DEVICE` (`auto`; see §4 for 4 GB VRAM tuning), and the
+`ASSESSMENT_*` queue knobs all have working defaults. Inside the Compose
+network the app reaches Postgres, Redis and Langfuse by service name, so
+`compose.yaml` overrides `DATABASE_HOST`, `REDIS_URL` and `LANGFUSE_HOST` for
+the containers automatically — [`DEPLOYMENT.md`](DEPLOYMENT.md) explains the
+split.
 
 > **Memory footprint (`ASSESSMENT_WORKER_CONCURRENCY=1`).** `api` and each
 > worker process load the embedder and cross-encoder (~3.1 GB per process, plus
@@ -158,27 +190,35 @@ From a clean clone, with `.env` filled in:
 #    crash-loop if they start before the index exists.
 docker compose up -d postgres redis
 
-# 2. Get the pre-processed corpus (skips the LLM parsing cost — ~10 MB download,
-#    no .env needed).
+# 2. Get the pre-processed corpus on the host via `uv` (m1-artifacts-v2, ~10 MB;
+#    includes build/parsed_clauses.*, build/chunks.*, and data/cache/clause_trees/,
+#    no .env or Tesseract needed).
 make fetch-corpus-artifacts
 
-# 3. Build the searchable index against the running Postgres:
-#    chunk -> load into Postgres -> embed.
+# 3. Build the searchable index on the host via `uv` against the running Postgres:
+#    skips parse/build-chunks when step 2's artifacts exist -> migrate -> load -> embed.
 make build-index
 
-# 4. Build the image, run migrations once, start api + worker.
+# 4. Build the ~9 GB image, run migrations once, start api + worker.
 docker compose up -d --build
 ```
 
-**About step 3.** The embedding pass runs a local model (no API cost) but a cold
-run over the full corpus is ~41 minutes of CPU time. To skip it, run
-`make fetch-embedding-cache` (or `make fetch-demo-artifacts`, which does step 2
-and the cache in one) *before* `make build-index` — with the cache in place the
-embed step re-fills every vector from disk in seconds without loading PyTorch
-weights. That download depends on a published `m3-embedding-cache-v1` release;
-until the maintainer publishes it, the fetch fails with a clear message and
-`make build-index` falls through to the real cold embed
-([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode").
+**About step 2 & step 3.** Both run on the host via `uv` (and Python 3.12).
+Because `m1-artifacts-v2` ships `build/chunks.*`, `build/chunks_manifest.json`,
+and `data/cache/clause_trees/` alongside `build/parsed_clauses.*`,
+`make build-index` skips both `parse` and `build-chunks` — no `LLM_*`
+credentials or Tesseract are needed for the artifact-backed path. (If you
+intentionally update `build/parsed_clauses.jsonl` later, run `make build-chunks`
+explicitly, since `build/chunks.jsonl` is an order-only prerequisite.)
+
+The embedding pass runs a local model (no API cost) but a cold run over the full
+corpus is ~41 minutes of CPU time. To skip it, run `make fetch-embedding-cache`
+(or `make fetch-demo-artifacts`, which does step 2 and the cache in one) *before*
+`make build-index` — with the cache in place the embed step re-fills every
+vector from disk in seconds without loading PyTorch weights. That download
+depends on a published `m3-embedding-cache-v1` release; until the maintainer
+publishes it, the fetch fails with HTTP 404 and `make build-index` falls through
+to the real cold embed ([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode").
 
 On a **4 GB VRAM GPU** (e.g. RTX 3050 Laptop, ~3.7 GiB usable), the default
 `EMBEDDING_BATCH_SIZE=64` can trigger `torch.OutOfMemoryError`. `make embed-chunks`
@@ -190,10 +230,12 @@ retries, try `EMBEDDING_BATCH_SIZE=8` or `16` in `.env` as a starting point
 `EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`.
 
 **About step 4.** `docker compose up -d --build` builds
-`insurance-claims-assessment:local`, runs the one-shot `migrate` service
-(`alembic upgrade head` + the LangGraph checkpointer's own schema) to
-completion, then starts `api` and `worker`. Both wait on `migrate` succeeding
-and on Postgres/Redis being healthy.
+`insurance-claims-assessment:local` (~9 GB, mostly PyTorch CUDA wheels even on
+CPU-only hosts), runs the one-shot `migrate` service (`alembic upgrade head` +
+the LangGraph checkpointer's own schema) to completion, then starts `api` and
+`worker` (downloading ~1.2 GB of Hugging Face weights into the `hf_cache`
+volume on first run). Both wait on `migrate` succeeding and on Postgres/Redis
+being healthy.
 
 ### Verify
 
@@ -428,16 +470,30 @@ worker | grep <id>` follows one claim end to end. See
 ## 9. Optional components
 
 **Tracing (self-hosted Langfuse).** Off by default (`TRACING_ENABLED=false`).
-To enable it, set `TRACING_ENABLED=true`, the three secrets
-(`openssl rand -hex 32` each: `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`,
-`LANGFUSE_ENCRYPTION_KEY`), and a non-empty `LANGFUSE_PUBLIC_KEY` /
-`LANGFUSE_SECRET_KEY` pair in `.env`. Then
-`docker compose --profile tracing up -d` adds `langfuse-web` / `langfuse-worker` /
-`clickhouse` / `minio` (after `langfuse-env-check` validates those five values)
-and opens the UI on `http://localhost:3000`. The project is seeded with the
-`LANGFUSE_*_KEY` values already in `.env`, so there is no key-copying step.
-Reading a trace, and a worked example of diagnosing a wrong verdict, are in
-[`OBSERVABILITY.md`](OBSERVABILITY.md).
+All five required Langfuse values ship **blank** in `.env.example`. To enable
+tracing, set all of these in `.env`:
+
+- `TRACING_ENABLED=true`
+- three generated secrets (`openssl rand -hex 32` each):
+  `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`
+- a non-empty key pair (`pk-lf-...` / `sk-lf-...` by convention):
+  `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`
+
+The remaining Langfuse variables also ship blank in `.env.example`:
+`LANGFUSE_CLICKHOUSE_PASSWORD` and `LANGFUSE_MINIO_ROOT_PASSWORD` fall back to
+Compose's local defaults (`clickhouse` / `miniosecret`),
+`LANGFUSE_INIT_ORG_ID` / `LANGFUSE_INIT_PROJECT_ID` fall back to
+`insurance-claims` / `claims-assessment`, and `LANGFUSE_INIT_USER_EMAIL` /
+`LANGFUSE_INIT_USER_PASSWORD` are optional for headless UI login on a fresh
+volume (otherwise create a user in the UI on first visit). Then
+`docker compose --profile tracing up -d` adds `langfuse-web` /
+`langfuse-worker` / `clickhouse` / `minio` (after `langfuse-env-check` validates
+the five required values) and opens the UI on `http://localhost:3000`. The
+project is seeded with the `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` values
+you set in `.env`, so there is no key-copying step. On an existing Postgres
+volume, `initdb` will not re-run — see [`OBSERVABILITY.md`](OBSERVABILITY.md)
+for the one-time `createdb` command, reading a trace, and a worked example of
+diagnosing a wrong verdict.
 
 **Prompt-injection classifier.** An advisory-only runtime classifier, **off by
 default**. On this project's Portuguese corpus it is *not* recommended — the
@@ -480,9 +536,12 @@ timestamp.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `api` / `worker` restart continuously right after `up` | The index files are missing. Run `make build-index` on the host (it creates `build/chunks.jsonl`), then `docker compose up -d`. |
+| `api` / `worker` restart continuously right after `up` | The index files are missing. Run `make fetch-corpus-artifacts && make build-index` on the host (or `make build-index` from raw PDFs), then `docker compose up -d`. |
 | `GET /ready` → 503, `vector_index` error | The `chunk` table has no embedded rows. Finish `make build-index` (the `embed-chunks` stage). |
 | `make embed-chunks` hits `CUDA out of memory` on a 4 GB GPU | Lower `EMBEDDING_BATCH_SIZE` in `.env` (try `8` or `16` as a starting point — not yet benchmarked on the RTX 3050), or force CPU with `EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`. Adaptive backoff also halves the batch size automatically down to `1` and falls back to CPU when `EMBEDDING_DEVICE=auto`. |
+| `HTTP 404` downloading `m3-embedding-cache-v1` | The `m3-embedding-cache-v1` release used by `make fetch-embedding-cache` / `make fetch-demo-artifacts` has not been published yet ([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode"). Run `make fetch-corpus-artifacts && make build-index` instead to embed locally. |
+| `FileNotFoundError` under `data/cache/clause_trees/` | An older corpus archive (`m1-artifacts-v1`) did not include clause trees or `build/chunks.*`. Re-run `make fetch-corpus-artifacts` (now pinned to `m1-artifacts-v2`), or run `make build-clause-tree` / `make parse` (requires Tesseract and `LLM_*`) to rebuild from raw PDFs. |
+| Compose `LANGFUSE_*` interpolation error or `langfuse-env-check` fails | Current `compose.yaml` keeps Langfuse optional (`${VAR:-}`) so untraced runs never fail interpolation; update if on an older checkout using `${VAR:?...}`. When running with `--profile tracing`, `langfuse-env-check` fails until all five required keys (`LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`) are set in `.env` (see §9 and [`OBSERVABILITY.md`](OBSERVABILITY.md)). |
 | Assessments always return `insufficient_information` | If `clarification_exhausted` is `true` and `context_sufficient` is `null`, the narrative omitted facts required by `intake` and hit the non-interactive clarification cap before retrieval ran (§8). Otherwise check `/ready`; if the index is fine, the retrieval pre-filter may be selecting nothing — see [`RETRIEVAL_NODE.md`](RETRIEVAL_NODE.md). |
 | Many claims `failed` with a provider `429` | The pinned provider is rate-limiting a sustained run. Use a quieter route, or raise `ASSESSMENT_RETRY_BACKOFF_SECONDS` / `ASSESSMENT_MAX_RETRIES` in `.env` ([`END_TO_END_EVALUATION.md`](END_TO_END_EVALUATION.md), arm 3). |
 | ~10% of a batch `failed` at intake | The fast model returned empty structured output on that route — a known robustness gap ([`PERFORMANCE.md`](PERFORMANCE.md), finding 6). A different fast route usually recovers them. |
