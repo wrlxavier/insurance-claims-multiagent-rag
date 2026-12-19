@@ -10,9 +10,10 @@ running each claim through the graph to the human checkpoint.
     make serve              # the API (one shell)
     make worker             # the workers (another shell)
 
-Concurrency is ``ASSESSMENT_WORKER_CONCURRENCY`` (default 2). On a
-memory-constrained box keep it at 1 -- each worker loads the embedder and the
-cross-encoder. See ``docs/ASYNC_PROCESSING.md``.
+Concurrency is ``ASSESSMENT_WORKER_CONCURRENCY`` (code default 2;
+``.env.example`` and ``compose.yaml`` ship 1). Keep it at 1 on 16 GB RAM
+hosts or 4 GB VRAM GPUs -- ``api`` and each worker load the embedder and the
+cross-encoder (~3.1 GB per process). See ``docs/ASYNC_PROCESSING.md``.
 """
 
 from infrastructure.queue.worker import run_worker

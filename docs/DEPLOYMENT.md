@@ -76,7 +76,7 @@ the `&app-build` / `&app-environment` YAML anchors, the same reuse pattern
 `compose.yaml` already uses for `langfuse-worker` / `langfuse-web`
 (`&langfuse-service` / `&langfuse-env`).
 
-## Environment: `.env` plus three network-address overrides
+## Environment: `.env` plus three network-address overrides and a worker default
 
 `api` / `worker` / `migrate` all use `env_file: .env` rather than
 re-declaring every `LLM_*` / `EMBEDDING_*` / `ASSESSMENT_*` key in
@@ -90,6 +90,10 @@ overrides exactly those three keys (`DATABASE_HOST`, `REDIS_URL`,
 `LANGFUSE_HOST`) on top of whatever `.env` sets for host-side tools
 (`make migrate`, `make build-index`, pytest) to use. `LANGFUSE_HOST` is inert
 unless the `tracing` profile is also started and `TRACING_ENABLED=true`.
+`worker` also adds `ASSESSMENT_WORKER_CONCURRENCY: ${ASSESSMENT_WORKER_CONCURRENCY:-1}`
+so local Compose defaults to a single worker even if an older `.env` leaves the
+key blank (~3.1 GB per process for `api` and each worker; set `2+` explicitly
+to scale).
 
 One caveat this override doesn't cover: if `.env` sets `DATABASE_URL`
 directly (its default is empty — `DATABASE_HOST` and friends are the

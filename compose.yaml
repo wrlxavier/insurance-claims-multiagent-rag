@@ -121,7 +121,11 @@ services:
     build: *app-build
     image: insurance-claims-assessment:local
     env_file: .env
-    environment: *app-environment
+    environment:
+      <<: *app-environment
+      # Default local Compose to 1 worker even if an older .env leaves this blank
+      # (~3.1 GB RAM per process for `api` + each worker); set 2+ explicitly to scale.
+      ASSESSMENT_WORKER_CONCURRENCY: ${ASSESSMENT_WORKER_CONCURRENCY:-1}
     command: ["python", "-m", "scripts.run_assessment_worker"]
     volumes: *app-volumes
     depends_on:
