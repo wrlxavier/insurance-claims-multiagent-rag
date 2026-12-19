@@ -10,10 +10,13 @@ PyMuPDF or Tesseract itself, since a missing upstream cache means
 here would hide that instead of failing loudly. Removes repeated
 headers/footers, table-of-contents lines and front-matter marketing/cover
 pages, caches the result under ``data/cache/boilerplate_removed/``, and
-writes a per-document removal report to
+writes a regenerable per-document removal report to
+``eval/runs/boilerplate_removal_report.md`` (gitignored); pass
+``--write-docs-report`` to also update the committed snapshot at
 ``docs/BOILERPLATE_REMOVAL_REPORT.md``.
 """
 
+import argparse
 from pathlib import Path
 
 from application.use_cases.boilerplate_removal import (
@@ -44,7 +47,8 @@ from infrastructure.parsing.normalization import NORMALIZATION_VERSION
 from infrastructure.parsing.ocr_caching import ocr_cache_path
 
 MANIFEST_PATH = Path("data/policies/manifest.csv")
-REPORT_PATH = Path("docs/BOILERPLATE_REMOVAL_REPORT.md")
+REPORT_PATH = Path("eval/runs/boilerplate_removal_report.md")
+DOCS_REPORT_PATH = Path("docs/BOILERPLATE_REMOVAL_REPORT.md")
 
 
 def load_extracted_document(
@@ -151,11 +155,30 @@ def run_boilerplate_removal(ocr_dpi: int) -> list[BoilerplateReportRow]:
     return rows
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--write-docs-report",
+        action="store_true",
+        help=f"also write the committed {DOCS_REPORT_PATH} snapshot.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     """Run boilerplate removal over the corpus and write the report."""
+    args = _parse_args(argv)
     settings = get_parsing_settings()
     rows = run_boilerplate_removal(settings.ocr_dpi)
-    REPORT_PATH.write_text(render_report(rows), encoding="utf-8")
+    report = render_report(rows)
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_PATH.write_text(report, encoding="utf-8")
+    written = [REPORT_PATH]
+    if args.write_docs_report:
+        DOCS_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DOCS_REPORT_PATH.write_text(report, encoding="utf-8")
+        written.append(DOCS_REPORT_PATH)
+    print(f"Wrote report to {', '.join(str(path) for path in written)}")
 
 
 if __name__ == "__main__":

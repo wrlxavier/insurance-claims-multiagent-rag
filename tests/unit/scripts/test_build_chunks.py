@@ -281,11 +281,13 @@ def test_main_does_not_write_outputs_when_build_fails(
     chunks_path = tmp_path / "chunks.jsonl"
     parquet_path = tmp_path / "chunks.parquet"
     manifest_path = tmp_path / "chunks_manifest.json"
-    report_path = tmp_path / "CHUNKING_REPORT.md"
+    report_path = tmp_path / "chunking_report.md"
+    docs_report_path = tmp_path / "CHUNKING_REPORT.md"
     monkeypatch.setattr(build_chunks, "CHUNKS_JSONL_PATH", chunks_path)
     monkeypatch.setattr(build_chunks, "CHUNKS_PARQUET_PATH", parquet_path)
     monkeypatch.setattr(build_chunks, "CHUNKS_MANIFEST_PATH", manifest_path)
     monkeypatch.setattr(build_chunks, "REPORT_PATH", report_path)
+    monkeypatch.setattr(build_chunks, "DOCS_REPORT_PATH", docs_report_path)
 
     def _boom(*, allow_fallback: bool = False) -> tuple[list[object], list[object]]:
         assert allow_fallback is False
@@ -300,9 +302,53 @@ def test_main_does_not_write_outputs_when_build_fails(
     assert not parquet_path.exists()
     assert not manifest_path.exists()
     assert not report_path.exists()
+    assert not docs_report_path.exists()
 
 
 @pytest.mark.unit
 def test_parse_args_allow_fallback_flag() -> None:
     assert build_chunks._parse_args([]).allow_fallback is False
     assert build_chunks._parse_args(["--allow-fallback"]).allow_fallback is True
+
+
+@pytest.mark.unit
+def test_report_paths_default_to_eval_runs() -> None:
+    assert build_chunks.REPORT_PATH == Path("eval/runs/chunking_report.md")
+    assert build_chunks.DOCS_REPORT_PATH == Path("docs/CHUNKING_REPORT.md")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("write_docs_report", [False, True])
+def test_main_gates_docs_report_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    write_docs_report: bool,
+) -> None:
+    chunks_path = tmp_path / "build" / "chunks.jsonl"
+    parquet_path = tmp_path / "build" / "chunks.parquet"
+    manifest_path = tmp_path / "build" / "chunks_manifest.json"
+    report_path = tmp_path / "eval" / "runs" / "chunking_report.md"
+    docs_report_path = tmp_path / "docs" / "CHUNKING_REPORT.md"
+    monkeypatch.setattr(build_chunks, "CHUNKS_JSONL_PATH", chunks_path)
+    monkeypatch.setattr(build_chunks, "CHUNKS_PARQUET_PATH", parquet_path)
+    monkeypatch.setattr(build_chunks, "CHUNKS_MANIFEST_PATH", manifest_path)
+    monkeypatch.setattr(build_chunks, "REPORT_PATH", report_path)
+    monkeypatch.setattr(build_chunks, "DOCS_REPORT_PATH", docs_report_path)
+    monkeypatch.setattr(
+        build_chunks,
+        "run_build_chunks",
+        lambda *, allow_fallback=False: ([], []),
+    )
+    monkeypatch.setattr(build_chunks, "write_chunks_parquet", lambda _r, _p: None)
+    monkeypatch.setattr(build_chunks, "write_chunks_jsonl", lambda _r, _p: None)
+    monkeypatch.setattr(build_chunks, "write_chunks_manifest", lambda _m, _p: None)
+    monkeypatch.setattr(build_chunks, "render_chunk_report", lambda _rows: "report\n")
+
+    argv = ["--write-docs-report"] if write_docs_report else []
+    build_chunks.main(argv)
+
+    assert report_path.read_text(encoding="utf-8") == "report\n"
+    if write_docs_report:
+        assert docs_report_path.read_text(encoding="utf-8") == "report\n"
+    else:
+        assert not docs_report_path.exists()

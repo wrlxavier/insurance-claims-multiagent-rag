@@ -19,6 +19,10 @@ contract M2's golden-set/eval tooling already depends on, and forcing every
 ``make parse`` run to also chunk would slow that loop for no benefit until
 [M3-02] (embeddings) actually consumes ``build/chunks.*``. Run via
 ``make build-chunks`` after ``make build-clause-tree``.
+
+Writes a regenerable per-document report to ``eval/runs/chunking_report.md``
+(gitignored); pass ``--write-docs-report`` to also update the committed
+snapshot at ``docs/CHUNKING_REPORT.md``.
 """
 
 import argparse
@@ -71,7 +75,8 @@ from infrastructure.rag.chunk_schema import SCHEMA_VERSION, ChunkRecord, flatten
 MANIFEST_PATH = Path("data/policies/manifest.csv")
 RULES_PATH = Path("data/parsing/clause_type_mapping.csv")
 LLM_CLASSIFICATION_CACHE_PATH = Path("data/cache/llm_classification/cache.jsonl")
-REPORT_PATH = Path("docs/CHUNKING_REPORT.md")
+REPORT_PATH = Path("eval/runs/chunking_report.md")
+DOCS_REPORT_PATH = Path("docs/CHUNKING_REPORT.md")
 
 
 def resolve_source(extraction_mode: str) -> Literal["text", "ocr"]:
@@ -272,17 +277,29 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "fail fast."
         ),
     )
+    parser.add_argument(
+        "--write-docs-report",
+        action="store_true",
+        help=f"also write the committed {DOCS_REPORT_PATH} snapshot.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Chunk the corpus, writing it plus a report and manifest under ``build/``."""
+    """Chunk the corpus, writing artifacts under ``build/`` and the report."""
     args = _parse_args(argv)
     records, rows = run_build_chunks(allow_fallback=args.allow_fallback)
 
     write_chunks_parquet(records, CHUNKS_PARQUET_PATH)
     write_chunks_jsonl(records, CHUNKS_JSONL_PATH)
-    REPORT_PATH.write_text(render_chunk_report(rows), encoding="utf-8")
+    report = render_chunk_report(rows)
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_PATH.write_text(report, encoding="utf-8")
+    written_reports = [REPORT_PATH]
+    if args.write_docs_report:
+        DOCS_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DOCS_REPORT_PATH.write_text(report, encoding="utf-8")
+        written_reports.append(DOCS_REPORT_PATH)
     manifest = ChunksBuildManifest(
         schema_version=SCHEMA_VERSION,
         chunking_version=CHUNKING_VERSION,
@@ -292,9 +309,10 @@ def main(argv: list[str] | None = None) -> None:
         total_chunk_count=len(records),
     )
     write_chunks_manifest(manifest, CHUNKS_MANIFEST_PATH)
+    report_paths = ", ".join(str(path) for path in written_reports)
     print(
         f"Wrote {len(records)} chunks across {len(rows)} documents to "
-        f"{CHUNKS_PARQUET_PATH}, {CHUNKS_JSONL_PATH}, {REPORT_PATH}, "
+        f"{CHUNKS_PARQUET_PATH}, {CHUNKS_JSONL_PATH}, {report_paths}, "
         f"{CHUNKS_MANIFEST_PATH}"
     )
 
