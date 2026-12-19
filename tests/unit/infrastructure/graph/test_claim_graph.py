@@ -262,17 +262,18 @@ def test_complete_claim_passes_straight_through() -> None:
     assert not out.get("clarification_questions")
     assert out.get("clarification_rounds", 0) == 0
     # intake -> retrieval -> then the parallel superstep: compatibility (one
-    # event) and consistency (two, one per leg). injection_scan also runs in
-    # this superstep ([M5-08 Appendix]) but the default GraphContext leaves
-    # its classifier as NO_CLASSIFIER, so it flags nothing and contributes no
-    # audit_trail entries -- a no-op run is invisible here by design. Order
-    # within the superstep follows the route list, but assert on counts to
-    # stay robust.
+    # event), consistency (two, one per leg), and injection_scan (one
+    # skipped_disabled event under the default NO_CLASSIFIER). Events within
+    # the superstep are sorted chronologically by timestamp.
     node_runs = [e.node for e in out["audit_trail"]]
     assert node_runs[:2] == ["intake", "retrieval"]
     assert node_runs.count("compatibility") == 1
     assert node_runs.count("consistency") == 2
-    assert node_runs.count("injection_scan") == 0
+    assert node_runs.count("injection_scan") == 1
+    scan_events = [e for e in out["audit_trail"] if e.node == "injection_scan"]
+    assert scan_events[0].action == "skipped_disabled"
+    timestamps = [e.timestamp for e in out["audit_trail"]]
+    assert timestamps == sorted(timestamps)
     # the recommendation node runs once, after both assessment branches, and
     # the human checkpoint closes the run
     assert node_runs.count("recommendation") == 1

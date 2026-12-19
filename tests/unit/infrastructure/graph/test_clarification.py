@@ -42,8 +42,13 @@ def _status_error(status: int) -> openai.APIStatusError:
 
 
 class _FakeRaw:
-    def __init__(self, usage_metadata: dict[str, int] | None) -> None:
+    def __init__(
+        self,
+        usage_metadata: dict[str, int] | None,
+        response_metadata: dict[str, object] | None = None,
+    ) -> None:
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
 
 
 class FakeChatModel:
@@ -54,11 +59,13 @@ class FakeChatModel:
         parsed: ClarificationOutput,
         *,
         usage_metadata: dict[str, int] | None = None,
+        response_metadata: dict[str, object] | None = None,
         fail_times: int = 0,
         fail_error: Exception | None = None,
     ) -> None:
         self.parsed = parsed
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.fail_times = fail_times
         self.fail_error = fail_error
         self.calls = 0
@@ -72,7 +79,10 @@ class FakeChatModel:
             self.received.append(messages)
             if self.calls <= self.fail_times:
                 raise self.fail_error or _transient_error()
-            return {"parsed": self.parsed, "raw": _FakeRaw(self.usage_metadata)}
+            return {
+                "parsed": self.parsed,
+                "raw": _FakeRaw(self.usage_metadata, self.response_metadata),
+            }
 
         return RunnableLambda(_invoke)
 
@@ -238,6 +248,7 @@ def test_records_one_audit_event_with_model_and_token_usage() -> None:
                 "output_tokens": 40,
                 "total_tokens": 540,
             },
+            response_metadata={"model_name": "fake-fast-model-2026-01"},
         ),
         {"missing_information": ["data_evento_vigencia"]},
     )
@@ -248,6 +259,7 @@ def test_records_one_audit_event_with_model_and_token_usage() -> None:
     assert event.node == "clarification"
     assert event.action == "generate_questions"
     assert event.model == "fake-fast-model"
+    assert event.model_version == "fake-fast-model-2026-01"
     assert event.token_usage is not None
     assert event.token_usage.total_tokens == 540
     assert event.confidence is None

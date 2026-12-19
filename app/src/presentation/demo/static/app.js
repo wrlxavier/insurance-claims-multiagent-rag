@@ -121,6 +121,8 @@ const ACTION_LABEL = {
   deterministic_checks: "verificações determinísticas",
   semantic_judgement: "julgamento semântico",
   flagged: "trecho sinalizado",
+  scan_clean: "varredura limpa",
+  skipped_disabled: "ignorado (desativado)",
   consolidate: "recomendação consolidada",
   persist_audit_trail_failed: "falha ao gravar trilha de auditoria",
 };

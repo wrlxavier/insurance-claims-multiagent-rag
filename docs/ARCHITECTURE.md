@@ -1437,11 +1437,13 @@ The classifier is exercised by a new, fixed node — `injection_scan` — added
 to the existing parallel fan-out alongside `compatibility`/`consistency`
 ([M4-07]'s topology, extended: `infrastructure.graph.build`). It runs on
 every claim; when the classifier is `NO_CLASSIFIER` (the default,
-`PROMPT_INJECTION_CLASSIFIER_ENABLED=false`), every `classify()` call is a
-no-op. When enabled, it scores the claim narrative and every retrieved
-clause excerpt and, for each flagged span, appends one `AuditEvent`
-(`node="injection_scan"`, `confidence=<score>`) — nothing else.
-**`injection_scan` returns only `audit_trail` or `{}`; no verdict, citation,
+`PROMPT_INJECTION_CLASSIFIER_ENABLED=false`), no model is consulted and the
+node emits a single `AuditEvent` (`node="injection_scan"`,
+`action="skipped_disabled"`). When enabled, it scores the claim narrative and
+every retrieved clause excerpt and appends one `AuditEvent`
+(`node="injection_scan"`, `action="flagged"`, `confidence=<score>`) per
+flagged span, or a single `action="scan_clean"` event when nothing is flagged.
+**`injection_scan` returns only `audit_trail`; no verdict, citation,
 or routing decision is ever conditioned on its output.** That is what makes
 "advisory, never blocking" a structural fact about the code, matching the
 Appendix's own framing ("non-blocking evaluation... optional defense-in-depth

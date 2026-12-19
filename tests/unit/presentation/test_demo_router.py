@@ -146,3 +146,27 @@ def test_progress_reports_unavailable_when_the_checkpoint_cannot_be_read(
     assert body["started"] is False
     assert body["pipeline"][0] == "intake"
     assert body["nodes_seen"] == []
+
+
+def test_progress_nodes_seen_includes_injection_scan_when_audit_event_present() -> None:
+    from infrastructure.graph.state import AuditEvent
+    from presentation.demo.progress import _nodes_from_audit_trail
+
+    trail = [
+        AuditEvent(node="intake", action="extract_entities"),
+        AuditEvent(node="retrieval", action="retrieve_clauses"),
+        AuditEvent(node="injection_scan", action="skipped_disabled"),
+        AuditEvent(node="consistency", action="deterministic_checks"),
+        AuditEvent(node="consistency", action="semantic_judgement"),
+        AuditEvent(node="compatibility", action="assess"),
+        AuditEvent(node="recommendation", action="consolidate"),
+    ]
+
+    assert _nodes_from_audit_trail(trail) == [
+        "intake",
+        "retrieval",
+        "injection_scan",
+        "consistency",
+        "compatibility",
+        "recommendation",
+    ]

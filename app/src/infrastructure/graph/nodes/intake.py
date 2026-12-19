@@ -28,6 +28,7 @@ from langgraph.runtime import Runtime
 
 from infrastructure.graph.context import GraphContext
 from infrastructure.graph.errors import SchemaValidationError
+from infrastructure.graph.llm_metadata import model_version, token_usage
 from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.intake import build_intake_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
@@ -36,7 +37,6 @@ from infrastructure.graph.state import (
     AuditEvent,
     ClaimState,
     ExtractedEntities,
-    TokenUsage,
 )
 
 _NODE_INPUT_PREVIEW_CHARS = 200
@@ -77,11 +77,13 @@ def intake(state: ClaimState, runtime: Runtime[GraphContext]) -> dict[str, objec
     )
     missing_information = list(dict.fromkeys(parsed.missing_information))
 
+    raw_message = result.get("raw")
     audit_event = AuditEvent(
         node="intake",
         action="extract_entities",
         model=context.llm_settings.llm_model_fast,
-        token_usage=_token_usage(result.get("raw")),
+        model_version=model_version(raw_message),
+        token_usage=token_usage(raw_message),
         node_input=raw_claim_text[:_NODE_INPUT_PREVIEW_CHARS],
     )
     return {
@@ -110,22 +112,3 @@ def _merge_entities(
         for name in ExtractedEntities.model_fields
     }
     return ExtractedEntities(**merged)
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

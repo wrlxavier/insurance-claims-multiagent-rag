@@ -52,8 +52,13 @@ def _status_error(status: int) -> openai.APIStatusError:
 
 
 class _FakeRaw:
-    def __init__(self, usage_metadata: dict[str, int] | None) -> None:
+    def __init__(
+        self,
+        usage_metadata: dict[str, int] | None,
+        response_metadata: dict[str, object] | None = None,
+    ) -> None:
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
 
 
 class FakeChatModel:
@@ -64,11 +69,13 @@ class FakeChatModel:
         responses: ConsistencyOutput | list[ConsistencyOutput],
         *,
         usage_metadata: dict[str, int] | None = None,
+        response_metadata: dict[str, object] | None = None,
         fail_times: int = 0,
         fail_error: Exception | None = None,
     ) -> None:
         self._responses = responses if isinstance(responses, list) else [responses]
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.fail_times = fail_times
         self.fail_error = fail_error
         self.calls = 0
@@ -85,7 +92,7 @@ class FakeChatModel:
             index = min(self.calls - self.fail_times - 1, len(self._responses) - 1)
             return {
                 "parsed": self._responses[index],
-                "raw": _FakeRaw(self.usage_metadata),
+                "raw": _FakeRaw(self.usage_metadata, self.response_metadata),
             }
 
         return RunnableLambda(_invoke)
@@ -236,6 +243,7 @@ def test_records_two_audit_events_one_per_leg() -> None:
             "output_tokens": 40,
             "total_tokens": 340,
         },
+        response_metadata={"model_name": "fake-fast-model-2026-01"},
     )
     out = _run(model, entities=ExtractedEntities(estimated_amount=-1.0))
 
@@ -246,13 +254,16 @@ def test_records_two_audit_events_one_per_leg() -> None:
     ]
     deterministic, semantic = trail
     assert deterministic.model is None
+    assert deterministic.model_version is None
     assert deterministic.token_usage is None
     assert deterministic.confidence is None
     assert "amount=1" in deterministic.node_input
     assert semantic.model == "fake-fast-model"
+    assert semantic.model_version == "fake-fast-model-2026-01"
     assert semantic.token_usage is not None
     assert semantic.token_usage.total_tokens == 340
     assert semantic.confidence is None
+    assert deterministic.timestamp <= semantic.timestamp
 
 
 @pytest.mark.unit

@@ -60,8 +60,13 @@ def _status_error(status: int) -> openai.APIStatusError:
 
 
 class _FakeRaw:
-    def __init__(self, usage_metadata: dict[str, int] | None) -> None:
+    def __init__(
+        self,
+        usage_metadata: dict[str, int] | None,
+        response_metadata: dict[str, object] | None = None,
+    ) -> None:
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
 
 
 class FakeChatModel:
@@ -72,11 +77,13 @@ class FakeChatModel:
         responses: RecommendationOutput | list[RecommendationOutput],
         *,
         usage_metadata: dict[str, int] | None = None,
+        response_metadata: dict[str, object] | None = None,
         fail_times: int = 0,
         fail_error: Exception | None = None,
     ) -> None:
         self._responses = responses if isinstance(responses, list) else [responses]
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.fail_times = fail_times
         self.fail_error = fail_error
         self.calls = 0
@@ -93,7 +100,7 @@ class FakeChatModel:
             index = min(self.calls - self.fail_times - 1, len(self._responses) - 1)
             return {
                 "parsed": self._responses[index],
-                "raw": _FakeRaw(self.usage_metadata),
+                "raw": _FakeRaw(self.usage_metadata, self.response_metadata),
             }
 
         return RunnableLambda(_invoke)
@@ -206,6 +213,7 @@ def test_consolidates_a_compatible_assessment() -> None:
     model = FakeChatModel(
         _draft("O evento é compatível; sustentado por doc-1:1.1."),
         usage_metadata={"input_tokens": 200, "output_tokens": 30, "total_tokens": 230},
+        response_metadata={"model_name": "fake-fast-model-2026-01"},
     )
     out = _run(
         model,
@@ -224,6 +232,7 @@ def test_consolidates_a_compatible_assessment() -> None:
     assert len(trail) == 1
     assert (trail[0].node, trail[0].action) == ("recommendation", "consolidate")
     assert trail[0].model == "fake-fast-model"
+    assert trail[0].model_version == "fake-fast-model-2026-01"
     assert trail[0].token_usage is not None
     assert trail[0].token_usage.total_tokens == 230
     assert trail[0].confidence == 0.8

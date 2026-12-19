@@ -28,6 +28,7 @@ from langgraph.runtime import Runtime
 
 from domain.verdict import Verdict
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_metadata import model_version, token_usage
 from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.compatibility import build_compatibility_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
@@ -80,6 +81,8 @@ def compatibility(
 
     result, parsed, errors, retries = _invoke_grounded(structured, messages, valid_ids)
 
+    raw_message = result.get("raw")
+
     if errors or parsed is None:
         return _abstain(
             "A avaliação não pôde ser fundamentada nas cláusulas recuperadas após "
@@ -88,7 +91,8 @@ def compatibility(
                 f"ungrounded_after={MAX_GROUNDING_ATTEMPTS} errors={errors[:3]}"
             ),
             model=context.llm_settings.llm_model_reasoning,
-            token_usage=_token_usage(result.get("raw")),
+            resolved_model_version=model_version(raw_message),
+            usage=token_usage(raw_message),
         )
 
     verdict = Verdict(parsed.verdict)
@@ -105,7 +109,8 @@ def compatibility(
         node="compatibility",
         action="assess",
         model=context.llm_settings.llm_model_reasoning,
-        token_usage=_token_usage(result.get("raw")),
+        model_version=model_version(raw_message),
+        token_usage=token_usage(raw_message),
         confidence=parsed.confidence,
         node_input=(
             f"verdict={verdict.value} n_clauses={len(citations)} "
@@ -120,7 +125,8 @@ def _abstain(
     *,
     node_input: str,
     model: str | None = None,
-    token_usage: TokenUsage | None = None,
+    resolved_model_version: str | None = None,
+    usage: TokenUsage | None = None,
 ) -> dict[str, object]:
     """Return an ``insufficient_information`` assessment plus its audit event."""
     assessment = CompatibilityAssessment(
@@ -133,7 +139,8 @@ def _abstain(
         node="compatibility",
         action="assess",
         model=model,
-        token_usage=token_usage,
+        model_version=resolved_model_version,
+        token_usage=usage,
         confidence=_ABSTAIN_CONFIDENCE,
         node_input=node_input[:_NODE_INPUT_PREVIEW_CHARS],
     )
@@ -207,22 +214,3 @@ def _correction_message(errors: list[str]) -> str:
         "If you cannot ground the assessment in the retrieved clauses, return "
         "verdict insufficient_information. Answer again."
     )
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

@@ -43,6 +43,7 @@ from langgraph.runtime import Runtime
 
 from domain.verdict import Verdict
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_metadata import model_version, token_usage
 from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.recommendation import build_recommendation_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
@@ -55,7 +56,6 @@ from infrastructure.graph.state import (
     ConsistencySignal,
     ExtractedEntities,
     Recommendation,
-    TokenUsage,
 )
 
 # Confidence ceilings -- product behaviour, defined and tested in code (like
@@ -188,7 +188,8 @@ def recommendation(
         node="recommendation",
         action="consolidate",
         model=model,
-        token_usage=_token_usage(raw_message),
+        model_version=None if model is None else model_version(raw_message),
+        token_usage=token_usage(raw_message),
         confidence=confidence,
         node_input=(
             f"posture={posture} verdict={effective_verdict.value} "
@@ -316,22 +317,3 @@ def _fallback_justification(
     if posture == _POSTURE_CLAIMANT_GAPS and missing_information:
         parts.append("Informações pendentes: " + ", ".join(missing_information) + ".")
     return " ".join(parts)
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

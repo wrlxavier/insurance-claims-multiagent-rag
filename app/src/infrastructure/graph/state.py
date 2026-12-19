@@ -73,11 +73,16 @@ class TokenUsage(BaseModel):
 class AuditEvent(BaseModel):
     """One entry in the append-only audit trail.
 
-    A deterministic node ([M4-06]'s Python checks) leaves ``model``,
-    ``model_version``, ``token_usage`` and ``confidence`` as ``None`` -- the
-    absence is itself the record that no model was consulted. ``node_input``
-    is a compact string the node chooses to record (the query it built, the
-    fields it read), not a dump of the whole state.
+    ``model`` is the configured model identifier requested via ``LlmSettings``;
+    ``model_version`` is the provider-reported resolved model identifier or
+    fingerprint extracted from ``response_metadata`` (``None`` when the
+    provider omits it or no model was called). A deterministic node ([M4-06]'s
+    Python checks, ``retrieval``, ``clarification_exhausted``, or a disabled
+    ``injection_scan``) leaves ``model``, ``model_version``, ``token_usage``
+    and ``confidence`` as ``None`` -- the absence is itself the record that no
+    model was consulted. ``node_input`` is a compact string the node chooses to
+    record (the query it built, the fields it read), not a dump of the whole
+    state.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -235,17 +240,19 @@ class HumanDecision(BaseModel):
 def append_audit_events(
     left: Sequence[AuditEvent], right: Sequence[AuditEvent]
 ) -> list[AuditEvent]:
-    """Fan-in reducer for ``audit_trail``: concatenate, accumulated first.
+    """Fan-in reducer for ``audit_trail``: merge in chronological order.
 
     ``audit_trail`` is the one channel written by every node and -- in
-    [M4-07]'s topology -- by the two assessment nodes in the same superstep.
-    Without a reducer LangGraph raises ``InvalidUpdateError`` on that
-    concurrent write; with this one both branches' events survive, in a
-    deterministic order (the existing trail, then this superstep's
-    additions). No dedup: a repeated event is a real signal (e.g. [M4-09]
-    re-running a node after an interrupt), not noise to hide.
+    [M4-07]'s topology -- by the parallel assessment branches in the same
+    superstep. Without a reducer LangGraph raises ``InvalidUpdateError`` on
+    that concurrent write. Sorting stably by ``timestamp`` keeps parallel
+    branch events in actual completion order (so ``sequence`` assigned downstream
+    is monotonically non-decreasing in time) while preserving prior causal order
+    and LangGraph's deterministic branch merge order on equal timestamps. No
+    dedup: a repeated event is a real signal (e.g. [M4-09] re-running a node
+    after an interrupt), not noise to hide.
     """
-    return [*left, *right]
+    return sorted([*left, *right], key=lambda event: event.timestamp)
 
 
 class _ClaimStateIn(TypedDict):

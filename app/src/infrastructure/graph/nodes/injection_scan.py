@@ -2,18 +2,19 @@
 
 Scores every untrusted span already in state -- the claim narrative and each
 retrieved clause's excerpt -- with ``runtime.context.classifier`` (a
-``infrastructure.graph.context.InjectionClassifierPort``). A flagged span
-becomes one ``AuditEvent``; nothing else. The node returns
-``{"audit_trail": [...]}`` or ``{}`` and **touches no other state key** -- no
+``infrastructure.graph.context.InjectionClassifierPort``). The node always
+returns ``{"audit_trail": [...]}`` and **touches no other state key** -- no
 verdict, no citation, no routing decision is ever conditioned on this node's
 output, which is what makes "advisory, never blocking" a structural fact
 about the code rather than a policy someone could quietly violate later.
 
 When the classifier is off (``runtime.context.classifier`` is
-``infrastructure.graph.context.NO_CLASSIFIER``, the default), every
-``classify`` call is a trivial no-op -- the node still runs (it is a fixed
-member of the parallel fan-out, see ``infrastructure.graph.build``) but costs
-nothing worth special-casing.
+``infrastructure.graph.context.NO_CLASSIFIER``, the default), no model is
+consulted and the node records a single ``action="skipped_disabled"``
+``AuditEvent`` so the run's progress view and durable audit trail still reflect
+that the node executed. When the classifier is enabled, each flagged span
+becomes an ``action="flagged"`` event; if every span is unflagged, the node
+records a single ``action="scan_clean"`` event.
 
 The deterministic containment this project actually relies on -- delimiters,
 schema rejection, metadata-only document trust -- lives in the prompt
@@ -25,7 +26,7 @@ second decision-maker.
 
 from langgraph.runtime import Runtime
 
-from infrastructure.graph.context import GraphContext
+from infrastructure.graph.context import NO_CLASSIFIER, GraphContext
 from infrastructure.graph.state import AuditEvent, ClaimState
 
 _NODE_INPUT_PREVIEW_CHARS = 200
@@ -41,6 +42,17 @@ def injection_scan(
         (citation.clause_id, citation.excerpt)
         for citation in state.get("citations") or []
     ]
+
+    if classifier is NO_CLASSIFIER:
+        return {
+            "audit_trail": [
+                AuditEvent(
+                    node="injection_scan",
+                    action="skipped_disabled",
+                    node_input=f"spans={len(spans)} classifier=disabled",
+                )
+            ]
+        }
 
     events: list[AuditEvent] = []
     for source, text in spans:
@@ -58,4 +70,12 @@ def injection_scan(
                     ),
                 )
             )
-    return {"audit_trail": events} if events else {}
+    if not events:
+        events.append(
+            AuditEvent(
+                node="injection_scan",
+                action="scan_clean",
+                node_input=f"spans={len(spans)} flagged=0",
+            )
+        )
+    return {"audit_trail": events}
