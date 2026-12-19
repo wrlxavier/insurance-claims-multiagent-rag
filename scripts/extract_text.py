@@ -8,9 +8,13 @@ document id and a hash of (PyMuPDF version, normalization version);
 ``ocr_required`` documents (no usable text layer) are rasterized and OCR'd
 via Tesseract [M1-02] and cached separately under ``data/cache/ocr/``, keyed
 by document id and DPI. Either way, unchanged inputs are not re-processed.
-Writes a per-document character report to ``docs/TEXT_EXTRACTION_REPORT.md``.
+Writes a regenerable per-document character report to
+``eval/runs/text_extraction_report.md`` (gitignored); pass
+``--write-docs-report`` to also update the committed snapshot at
+``docs/TEXT_EXTRACTION_REPORT.md``.
 """
 
+import argparse
 from pathlib import Path
 
 from application.use_cases.extraction_policy import (
@@ -35,7 +39,8 @@ from infrastructure.parsing.report import ExtractionReportRow, render_report
 
 RAW_DIR = Path("data/policies/raw")
 MANIFEST_PATH = Path("data/policies/manifest.csv")
-REPORT_PATH = Path("docs/TEXT_EXTRACTION_REPORT.md")
+REPORT_PATH = Path("eval/runs/text_extraction_report.md")
+DOCS_REPORT_PATH = Path("docs/TEXT_EXTRACTION_REPORT.md")
 
 _extractor = PyMuPdfTextExtractor()
 
@@ -124,13 +129,30 @@ def run_extraction(
     return rows
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--write-docs-report",
+        action="store_true",
+        help=f"also write the committed {DOCS_REPORT_PATH} snapshot.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     """Run extraction dispatch over the corpus and write the report."""
+    args = _parse_args(argv)
     settings = get_parsing_settings()
     rows = run_extraction(settings.low_char_page_threshold, settings.ocr_dpi)
-    REPORT_PATH.write_text(
-        render_report(rows, settings.low_char_page_threshold), encoding="utf-8"
-    )
+    report = render_report(rows, settings.low_char_page_threshold)
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_PATH.write_text(report, encoding="utf-8")
+    written = [REPORT_PATH]
+    if args.write_docs_report:
+        DOCS_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DOCS_REPORT_PATH.write_text(report, encoding="utf-8")
+        written.append(DOCS_REPORT_PATH)
+    print(f"Wrote report to {', '.join(str(path) for path in written)}")
 
 
 if __name__ == "__main__":

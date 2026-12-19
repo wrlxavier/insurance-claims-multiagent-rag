@@ -23,7 +23,7 @@ help:
 	@echo "  remove-boilerplate - Remove boilerplate from the cached extraction"
 	@echo "  build-clause-tree - Recover the clause tree from the cleaned corpus"
 	@echo "  parse             - Rebuild the parsed-clause corpus under build/"
-	@echo "  build-chunks      - M3-01: chunk the clause tree into build/chunks.{parquet,jsonl} + docs/CHUNKING_REPORT.md"
+	@echo "  build-chunks      - M3-01: chunk the clause tree into build/chunks.{parquet,jsonl} + eval/runs/chunking_report.md"
 	@echo "  check-embedding-input-length - M3-02: tokenise build/chunks.jsonl with the pinned embedding model and check every chunk fits its input window"
 	@echo "  load-chunks       - M3-02: upsert build/chunks.jsonl into the chunk table (idempotent; needs Postgres + make migrate)"
 	@echo "  embed-chunks      - M3-02: embed every chunk still missing a vector with the local sentence-transformers model (depends on load-chunks; runs the optional embed uv group; writes eval/runs/embedding_cost_report.{md,json})"

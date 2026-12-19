@@ -9,7 +9,9 @@ removal itself, since a missing cache means ``scripts/remove_boilerplate.py``
 has not been run yet, and silently re-deriving it here would hide that
 instead of failing loudly. Segments the document into a clause hierarchy,
 caches the result under ``data/cache/clause_trees/``, and writes a
-per-document report to ``docs/CLAUSE_TREE_REPORT.md``.
+regenerable per-document report to ``eval/runs/clause_tree_report.md``
+(gitignored); pass ``--write-docs-report`` to also update the committed
+snapshot at ``docs/CLAUSE_TREE_REPORT.md``.
 
 Documents whose orphan-text ratio exceeds
 ``CLAUSE_TREE_ORPHAN_RATIO_THRESHOLD`` raise
@@ -66,7 +68,8 @@ from infrastructure.parsing.clause_tree_report import ClauseTreeReportRow, rende
 from infrastructure.parsing.manifest import read_manifest
 
 MANIFEST_PATH = Path("data/policies/manifest.csv")
-REPORT_PATH = Path("docs/CLAUSE_TREE_REPORT.md")
+REPORT_PATH = Path("eval/runs/clause_tree_report.md")
+DOCS_REPORT_PATH = Path("docs/CLAUSE_TREE_REPORT.md")
 CHECKPOINT_DIR = Path("docs/clause_tree_checkpoints")
 
 SegmentationFailure = OrphanTextExceedsThresholdError | ClauseSizeExceedsThresholdError
@@ -268,7 +271,7 @@ def run_checkpoint(document_ids: set[str]) -> None:
         raise ValueError(f"Document id(s) not found in manifest: {sorted(missing)}")
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--checkpoint-docs",
@@ -289,12 +292,20 @@ def _parse_args() -> argparse.Namespace:
             "of failing fast."
         ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--write-docs-report",
+        action="store_true",
+        help=(
+            f"also write the committed {DOCS_REPORT_PATH} snapshot "
+            "(ignored in --checkpoint-docs mode)."
+        ),
+    )
+    return parser.parse_args(argv)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """Run clause-tree segmentation over the corpus (or a checkpoint subset)."""
-    args = _parse_args()
+    args = _parse_args(argv)
     settings = get_parsing_settings()
 
     if args.checkpoint_docs:
@@ -308,10 +319,15 @@ def main() -> None:
         max_char_count=settings.clause_max_char_count,
         continue_on_orphan_failure=args.continue_on_orphan_failure,
     )
-    REPORT_PATH.write_text(
-        render_report(rows, threshold=settings.clause_tree_orphan_ratio_threshold),
-        encoding="utf-8",
-    )
+    report = render_report(rows, threshold=settings.clause_tree_orphan_ratio_threshold)
+    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_PATH.write_text(report, encoding="utf-8")
+    written = [REPORT_PATH]
+    if args.write_docs_report:
+        DOCS_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DOCS_REPORT_PATH.write_text(report, encoding="utf-8")
+        written.append(DOCS_REPORT_PATH)
+    print(f"Wrote report to {', '.join(str(path) for path in written)}")
     if failures:
         raise ExceptionGroup(
             f"{len(failures)} document(s) exceeded the orphan-ratio threshold", failures
