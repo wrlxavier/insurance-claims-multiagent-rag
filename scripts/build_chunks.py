@@ -5,13 +5,14 @@ Reads every document's clause tree from ``data/cache/clause_trees/`` (this
 script never re-segments -- a missing cache means
 ``scripts/build_clause_tree.py`` has not been run yet, and silently
 re-deriving it here would hide that instead of failing loudly, mirroring
-``scripts/build_corpus.py``'s own convention), classifies each clause the
-same way ``scripts/build_corpus.py`` does (cache-backed, so this re-run is
-free once ``data/cache/llm_classification/cache.jsonl`` is warm), chunks
-the result via [application.use_cases.chunking.chunk_typed_clauses],
-flattens against [infrastructure.rag.chunk_schema.ChunkRecord], and writes
-the combined chunk corpus plus a per-document Markdown report and build
-manifest.
+``scripts/build_corpus.py``'s own convention). Reuses already-computed LLM
+classifications from ``build/parsed_clauses.jsonl`` whenever
+``(document_id, clause_id, text_hash)`` matches, so changing runtime
+``LLM_MODEL_FAST`` never triggers a cache miss or unexpected API calls on a
+warm corpus. Only clauses missing from ``build/parsed_clauses.jsonl`` (or
+whose title/text changed) fall back to the cache-backed LLM classifier, which
+fails fast on permanent errors (e.g. HTTP 401/402/403) and on exhausted
+transient retries unless ``--allow-fallback`` is passed.
 
 Not part of ``make parse`` -- ``build/parsed_clauses.*`` is the frozen
 contract M2's golden-set/eval tooling already depends on, and forcing every
@@ -20,22 +21,36 @@ contract M2's golden-set/eval tooling already depends on, and forcing every
 ``make build-chunks`` after ``make build-clause-tree``.
 """
 
+import argparse
+import hashlib
+import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Literal
 
 from tqdm import tqdm
 
+from application.ports.clause_classifier import ClauseClassifierPort
 from application.use_cases.chunking import CHUNKING_VERSION, chunk_typed_clauses
-from application.use_cases.clause_classification import classify_and_enrich_clauses
+from application.use_cases.clause_classification import (
+    classify_and_enrich_clauses,
+    normalize_heading,
+)
 from application.use_cases.clause_segmentation import CLAUSE_SEGMENTATION_VERSION
+from domain.clause_classification import ClauseType, TypeSource
 from domain.clause_tree import ClauseTree
 from infrastructure.config.llm_client_factory import build_chat_model
 from infrastructure.config.settings import get_chunking_settings, get_llm_settings
+from infrastructure.llm_errors import is_transient_llm_error
 from infrastructure.parsing.clause_tree_caching import (
     clause_tree_cache_path,
     compute_clause_tree_cache_key,
     read_clause_tree_cache,
 )
+from infrastructure.parsing.corpus_artifact import (
+    JSONL_PATH as PARSED_CLAUSES_JSONL_PATH,
+)
+from infrastructure.parsing.corpus_artifact import read_parsed_clauses_jsonl
 from infrastructure.parsing.llm_classification_cache import CachingClauseClassifier
 from infrastructure.parsing.llm_classifier import LangchainClauseClassifier
 from infrastructure.parsing.manifest import read_manifest
@@ -85,11 +100,69 @@ def load_clause_tree(document_id: str, filename: str) -> ClauseTree:
     return read_clause_tree_cache(path)
 
 
-def run_build_chunks() -> tuple[list[ChunkRecord], list[ChunkReportRow]]:
-    """Chunk every document's clause tree. Returns (records, report_rows)."""
-    manifest_records = read_manifest(MANIFEST_PATH)
-    rules = load_classification_rules(RULES_PATH)
-    chunking_settings = get_chunking_settings()
+class _NoClassifier:
+    """Guard passed when every clause matched rules or ``parsed_clauses.jsonl``."""
+
+    def classify(self, clause_title: str, clause_text: str) -> tuple[ClauseType, float]:
+        raise AssertionError(f"Unexpected LLM classification call for {clause_title!r}")
+
+
+def clause_content_hash(clause_title: str, clause_text: str) -> str:
+    """Hash a clause's title and text so reused classifications stay exact."""
+    payload = f"{clause_title}\x00{clause_text}".encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def load_preclassified_clauses(
+    path: Path,
+) -> dict[tuple[str, str, str], tuple[ClauseType, float]]:
+    """Index LLM classifications from ``build/parsed_clauses.jsonl`` by content hash.
+
+    Returns an empty dict when ``path`` does not exist yet. Only ``TypeSource.LLM``
+    rows with a non-null confidence are indexed: deterministic rules still run
+    first inside ``classify_and_enrich_clauses``.
+    """
+    if not path.exists():
+        return {}
+    lookup: dict[tuple[str, str, str], tuple[ClauseType, float]] = {}
+    for record in read_parsed_clauses_jsonl(path):
+        if record.type_source != TypeSource.LLM or record.confidence is None:
+            continue
+        key = (
+            record.document_id,
+            record.clause_id,
+            clause_content_hash(record.title, record.text),
+        )
+        lookup[key] = (record.clause_type, record.confidence)
+    return lookup
+
+
+def match_tree_preclassified(
+    tree: ClauseTree,
+    lookup: Mapping[tuple[str, str, str], tuple[ClauseType, float]],
+) -> dict[str, tuple[ClauseType, float]]:
+    """Return ``clause_id -> (clause_type, confidence)`` hits for one tree."""
+    matched: dict[str, tuple[ClauseType, float]] = {}
+    for clause in tree.all_clauses:
+        full_text = "\n".join(clause.content_lines)
+        key = (
+            clause.document_id,
+            clause.clause_id,
+            clause_content_hash(clause.title, full_text),
+        )
+        if key in lookup:
+            matched[clause.clause_id] = lookup[key]
+    return matched
+
+
+def _matches_any_rule(
+    title: str, rules: list[tuple[re.Pattern[str], ClauseType]]
+) -> bool:
+    normalized_title = normalize_heading(title)
+    return any(pattern.search(normalized_title) for pattern, _ in rules)
+
+
+def _build_default_classifier() -> tuple[ClauseClassifierPort, int]:
     llm_settings = get_llm_settings()
     llm = build_chat_model(
         llm_settings,
@@ -102,6 +175,23 @@ def run_build_chunks() -> tuple[list[ChunkRecord], list[ChunkReportRow]]:
         model=llm_settings.llm_model_fast,
         cache_path=LLM_CLASSIFICATION_CACHE_PATH,
     )
+    return classifier, llm_settings.llm_classification_max_workers
+
+
+def run_build_chunks(
+    *,
+    allow_fallback: bool = False,
+    parsed_clauses_path: Path = PARSED_CLAUSES_JSONL_PATH,
+    classifier_factory: Callable[[], tuple[ClauseClassifierPort, int]] | None = None,
+) -> tuple[list[ChunkRecord], list[ChunkReportRow]]:
+    """Chunk every document's clause tree. Returns (records, report_rows)."""
+    manifest_records = read_manifest(MANIFEST_PATH)
+    rules = load_classification_rules(RULES_PATH)
+    chunking_settings = get_chunking_settings()
+    preclassified_lookup = load_preclassified_clauses(parsed_clauses_path)
+    build_classifier = classifier_factory or _build_default_classifier
+    classifier: ClauseClassifierPort | None = None
+    max_workers = 1
 
     records: list[ChunkRecord] = []
     rows: list[ChunkReportRow] = []
@@ -110,12 +200,35 @@ def run_build_chunks() -> tuple[list[ChunkRecord], list[ChunkReportRow]]:
         filename = entry["filename"]
         source = resolve_source(entry["extraction_mode"])
         tree = load_clause_tree(document_id, filename)
+        tree_preclassified = match_tree_preclassified(tree, preclassified_lookup)
+        miss_count = sum(
+            1
+            for clause in tree.all_clauses
+            if clause.clause_id not in tree_preclassified
+            and not _matches_any_rule(clause.title, rules)
+        )
+        if miss_count > 0:
+            if classifier is None:
+                print(
+                    f"{filename}: {miss_count} clause(s) unmatched in "
+                    f"{parsed_clauses_path}; falling back to LLM classifier."
+                )
+                classifier, max_workers = build_classifier()
+            active_classifier = classifier
+            active_max_workers = max_workers
+        else:
+            active_classifier = _NoClassifier()
+            active_max_workers = 1
+
         typed_clauses = classify_and_enrich_clauses(
             tree,
             manifest_records,
             rules,
-            classifier,
-            max_workers=llm_settings.llm_classification_max_workers,
+            active_classifier,
+            max_workers=active_max_workers,
+            is_transient=is_transient_llm_error,
+            allow_fallback=allow_fallback,
+            preclassified=tree_preclassified,
         )
         chunks, report = chunk_typed_clauses(
             typed_clauses,
@@ -146,9 +259,26 @@ def run_build_chunks() -> tuple[list[ChunkRecord], list[ChunkReportRow]]:
     return records, rows
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Chunk the parsed-clause corpus into build/chunks.{parquet,jsonl}."
+    )
+    parser.add_argument(
+        "--allow-fallback",
+        action="store_true",
+        help=(
+            "Fall back to (ClauseType.OTHER, 0.0) when transient LLM errors "
+            "exhaust retries. Permanent errors (e.g. HTTP 401/402/403) always "
+            "fail fast."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     """Chunk the corpus, writing it plus a report and manifest under ``build/``."""
-    records, rows = run_build_chunks()
+    args = _parse_args(argv)
+    records, rows = run_build_chunks(allow_fallback=args.allow_fallback)
 
     write_chunks_parquet(records, CHUNKS_PARQUET_PATH)
     write_chunks_jsonl(records, CHUNKS_JSONL_PATH)

@@ -36,6 +36,9 @@ def test_transient_faults_are_recognised(exc: BaseException) -> None:
     [
         ValueError("schema mismatch"),
         _api_status_error(400),
+        _api_status_error(401),
+        _api_status_error(402),
+        _api_status_error(403),
         _api_status_error(404),
         RuntimeError("bug"),
     ],

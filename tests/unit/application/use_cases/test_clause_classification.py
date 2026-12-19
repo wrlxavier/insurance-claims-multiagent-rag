@@ -128,7 +128,13 @@ def test_classify_and_enrich_llm_failure_fallback() -> None:
     classifier = DummyClassifier(ClauseType.CONDITION, 0.95, should_fail=True)
 
     results = classify_and_enrich_clauses(
-        tree, records, rules, classifier, sleep=lambda seconds: None
+        tree,
+        records,
+        rules,
+        classifier,
+        sleep=lambda seconds: None,
+        is_transient=lambda _exc: True,
+        allow_fallback=True,
     )
     assert len(results) == 1
     assert results[0].clause_type == ClauseType.OTHER
@@ -165,7 +171,12 @@ def test_classify_and_enrich_retries_then_succeeds() -> None:
     sleeps: list[float] = []
 
     results = classify_and_enrich_clauses(
-        tree, records, rules, classifier, sleep=sleeps.append
+        tree,
+        records,
+        rules,
+        classifier,
+        sleep=sleeps.append,
+        is_transient=lambda _exc: True,
     )
 
     assert len(results) == 1
@@ -185,7 +196,13 @@ def test_classify_and_enrich_exhausts_retries_then_falls_back_to_other() -> None
     sleeps: list[float] = []
 
     results = classify_and_enrich_clauses(
-        tree, records, rules, classifier, sleep=sleeps.append
+        tree,
+        records,
+        rules,
+        classifier,
+        sleep=sleeps.append,
+        is_transient=lambda _exc: True,
+        allow_fallback=True,
     )
 
     assert len(results) == 1
@@ -193,6 +210,129 @@ def test_classify_and_enrich_exhausts_retries_then_falls_back_to_other() -> None
     assert results[0].confidence == 0.0
     assert classifier.call_count == 3
     assert sleeps == [5.0, 5.0]
+
+
+def test_classify_and_enrich_exhausted_transient_raises_without_allow_fallback() -> (
+    None
+):
+    tree = build_dummy_tree("Condições Especiais")
+    records = [{"id": "1", "susep_process": "123", "cnpj": "456"}]
+    rules: list[tuple[re.Pattern[str], ClauseType]] = []
+    classifier = CountingClassifier(
+        calls_to_fail=99, expected_type=ClauseType.COVERAGE, confidence=0.8
+    )
+    sleeps: list[float] = []
+
+    with pytest.raises(RuntimeError, match="transient failure"):
+        classify_and_enrich_clauses(
+            tree,
+            records,
+            rules,
+            classifier,
+            sleep=sleeps.append,
+            is_transient=lambda _exc: True,
+        )
+
+    assert classifier.call_count == 3
+    assert sleeps == [5.0, 5.0]
+
+
+def test_classify_and_enrich_permanent_error_fails_fast_even_with_allow_fallback() -> (
+    None
+):
+    tree = build_dummy_tree("Condições Especiais")
+    records = [{"id": "1", "susep_process": "123", "cnpj": "456"}]
+    rules: list[tuple[re.Pattern[str], ClauseType]] = []
+    classifier = CountingClassifier(
+        calls_to_fail=99, expected_type=ClauseType.COVERAGE, confidence=0.8
+    )
+    sleeps: list[float] = []
+
+    with pytest.raises(RuntimeError, match="transient failure"):
+        classify_and_enrich_clauses(
+            tree,
+            records,
+            rules,
+            classifier,
+            sleep=sleeps.append,
+            is_transient=lambda _exc: False,
+            allow_fallback=True,
+        )
+
+    assert classifier.call_count == 1
+    assert sleeps == []
+
+
+def test_classify_and_enrich_parallel_permanent_error_aborts_remaining() -> None:
+    import threading
+
+    titles = [f"Clause {i}" for i in range(20)]
+    tree = build_multi_clause_tree(titles)
+    records = [{"id": "1", "susep_process": "123", "cnpj": "456"}]
+    rules: list[tuple[re.Pattern[str], ClauseType]] = []
+
+    class PermanentFailureClassifier:
+        def __init__(self) -> None:
+            self._lock = threading.Lock()
+            self.call_count = 0
+
+        def classify(
+            self, clause_title: str, clause_text: str
+        ) -> tuple[ClauseType, float]:
+            with self._lock:
+                self.call_count += 1
+            if clause_title == "Clause 0":
+                raise ValueError("HTTP 402 Payment Required")
+            raise RuntimeError("transient")
+
+    def _is_transient(exc: BaseException) -> bool:
+        return isinstance(exc, RuntimeError)
+
+    classifier = PermanentFailureClassifier()
+    sleeps: list[float] = []
+
+    with pytest.raises(ValueError, match="HTTP 402 Payment Required"):
+        classify_and_enrich_clauses(
+            tree,
+            records,
+            rules,
+            classifier,
+            max_workers=2,
+            sleep=lambda s: sleeps.append(s) or threading.Event().wait(0.05),
+            is_transient=_is_transient,
+            allow_fallback=True,
+        )
+
+    assert classifier.call_count < len(titles)
+
+
+def test_classify_and_enrich_reuses_preclassified_after_rules() -> None:
+    titles = ["Riscos Excluídos", "Condições Especiais", "Nova Cláusula"]
+    tree = build_multi_clause_tree(titles)
+    records = [{"id": "1", "susep_process": "123", "cnpj": "456"}]
+    rules = [(re.compile(r"^riscos excluidos$"), ClauseType.EXCLUSION)]
+    classifier = DummyClassifier(ClauseType.PROCEDURE, 0.88)
+
+    results = classify_and_enrich_clauses(
+        tree,
+        records,
+        rules,
+        classifier,
+        preclassified={
+            "c0": (ClauseType.OTHER, 0.1),  # Rule pass must still win.
+            "c1": (ClauseType.CONDITION, 0.92),
+        },
+    )
+
+    assert [
+        (r.clause.clause_id, r.clause_type, r.type_source, r.confidence)
+        for r in results
+    ] == [
+        ("c0", ClauseType.EXCLUSION, TypeSource.RULE, 1.0),
+        ("c1", ClauseType.CONDITION, TypeSource.LLM, 0.92),
+        ("c2", ClauseType.PROCEDURE, TypeSource.LLM, 0.88),
+    ]
+    assert classifier.called
 
 
 class MappingClassifier:
@@ -278,6 +418,8 @@ def test_classify_and_enrich_parallel_keeps_exception_fallback() -> None:
         MappingClassifier(mapping, fail_titles),
         max_workers=4,
         sleep=lambda seconds: None,
+        is_transient=lambda _exc: True,
+        allow_fallback=True,
     )
 
     for typed in results:
