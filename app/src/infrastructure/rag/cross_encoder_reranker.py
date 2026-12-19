@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from infrastructure.rag.new_impl_registry import register_new_impl
 from infrastructure.rag.reranker_config import (
     RERANKER_MAX_INPUT_TOKENS,
     RERANKER_MODEL_ID,
@@ -63,6 +64,7 @@ class CrossEncoderReranker:
                 "first."
             ) from exc
 
+        register_new_impl()
         self._batch_size = batch_size
         self._model = CrossEncoder(
             RERANKER_MODEL_ID,

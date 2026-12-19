@@ -87,6 +87,54 @@ is missing. The checkpointer schema is probed at startup too.
 narrative as `[Apólice registrada: processo SUSEP …]` so intake extracts it and
 retrieval pre-filters on it.
 
+**Duplicate `claim_id` policy (intentional re-assessment history).** `claim_id`
+identifies the business claim narrative, whereas `assessment_id` identifies one
+assessment run of it. Submitting the same `claim_id` again intentionally mints a
+fresh `assessment_id` and queues a new run — this preserves re-assessment
+history (for example, re-submitting after a `failed` job or re-assessing with
+updated details), and every completed run for a claim can be retrieved newest
+first via `GET /v1/assessments?claim_id=<id>`. Active `pending` / `running` jobs
+for a `claim_id` are not blocked either, so a stale `pending` row (from the
+commit-before-enqueue window noted in [`ASYNC_PROCESSING.md`](ASYNC_PROCESSING.md))
+can never lock a claim out of resubmission.
+
+**Idempotency (`Idempotency-Key` header, optional).** To prevent accidental
+double-clicks or client retries from spawning duplicate LLM runs — including
+when `claim_id` is omitted and server-minted — send an `Idempotency-Key` header
+(non-empty after trimming, up to 255 characters):
+
+- **First request** with key `K`: persists the job with `K` and a SHA-256
+  fingerprint of the normalized submission (`raw_text`, canonical `policy_ref`,
+  and caller-supplied `claim_id`), commits, enqueues once, and returns `202`.
+- **Replay** with the same key `K` and the same normalized payload: returns
+  `202 Accepted` with the original `assessment_id` and `Location` header without
+  creating or enqueueing a second job (safe under concurrent retries).
+- **Conflict** — reusing key `K` with a different payload: returns `409 Conflict`
+  with `code: "idempotency_key_conflict"` and `details: {"idempotency_key": K}`.
+- **Invalid header** — blank/whitespace-only or > 255 characters: returns `422`
+  with `code: "invalid_request"`.
+- **Header omitted**: every `POST` starts a new assessment run.
+
+**Clarification is non-interactive on this endpoint.** The worker runs the
+`intake <-> clarification` loop autonomously with no `interrupt()` and no reply
+channel for claimant follow-ups (`POST /v1/assessments/{id}/decision` only
+resolves the final `human_review` checkpoint). If `intake` leaves
+`missing_information` non-empty (for example, when `raw_text` omits the event
+date or damage severity/amount), the graph loops up to
+`MAX_CLARIFICATION_ROUNDS = 2` (`intake ×3`, `clarification ×2`), appending
+previously generated questions to the prompt on each pass, then routes through
+`clarification_exhausted` → `recommendation` → `human_review` without running
+retrieval. The generated questions stay internal to `ClaimState`
+(`clarification_questions`) and are not exposed by `GET /v1/assessments/{id}`
+or `GET /v1/assessments/{id}/audit`. Incomplete narratives therefore still incur
+fast-model token usage across every round while ending at
+`verdict: "insufficient_information"`, `citations: []`, `is_grounded: false`,
+`context_sufficient: null`, and `clarification_exhausted: true`. Include event
+date, location, vehicle usage, damage description, and severity or estimated
+amount in `raw_text` when exercising the full RAG path (see
+[`CLARIFICATION_LOOP.md`](CLARIFICATION_LOOP.md) and
+[`GETTING_STARTED.md`](GETTING_STARTED.md)).
+
 ### `GET /v1/assessments/{id}`
 
 The lifecycle view. While the run is queued or failed there is no
@@ -99,7 +147,13 @@ recommendation yet — the verdict/prose/citation fields are `null` / `[]` and
   "created_at": "2026-09-04T12:00:00Z", "decision": null }
 ```
 
-Once `status` reaches `awaiting_review` (or `decided`) it is the full aggregate:
+Once `status` reaches `awaiting_review` (or `decided`) it is the full aggregate
+(illustrative values — exact `verdict`, `confidence`, `reasoning`, `citations`,
+and `relevance_score` vary per LLM run; when the non-interactive clarification
+loop exhausts before retrieval, `verdict` is `"insufficient_information"`,
+`confidence` is `0.0`, `is_grounded` is `false`, `citations` is `[]`,
+`context_sufficient` is `null`, `clarification_exhausted` is `true`, and
+`missing_information` lists the unresolved tags):
 
 ```json
 { "assessment_id": "...", "claim_id": "...", "status": "awaiting_review",
@@ -109,7 +163,8 @@ Once `status` reaches `awaiting_review` (or `decided`) it is the full aggregate:
   "citations": [ { "clause_id": "...", "document_id": "...",
                    "susep_process": "15414.610650/2024-59",
                    "clause_type": "coverage", "excerpt": "...",
-                   "relevance_score": 0.83 } ],
+                   "relevance_score": 0.83,
+                   "retrieval_source": "rerank" } ],
   "consistency_flags": [ { "check": "...", "severity": "attention",
                            "detail": "...", "source": "deterministic" } ],
   "context_sufficient": true, "clarification_exhausted": false,
@@ -118,6 +173,9 @@ Once `status` reaches `awaiting_review` (or `decided`) it is the full aggregate:
 ```
 
 `status` is one of `pending`, `running`, `awaiting_review`, `decided`, `failed`.
+On each citation, `retrieval_source` is `"rerank"` (cross-encoder scored,
+`relevance_score >= 0.0`) or `"exclusion_co_retrieval"` (structurally injected
+exclusion that never ran through the cross-encoder, `relevance_score: null`).
 
 ### `GET /v1/assessments`
 
@@ -217,10 +275,11 @@ Uniform envelope; `code` is stable, branch on it:
 | --- | --- | --- |
 | `assessment_not_found` | 404 | `GET` / decision / audit on an unknown id |
 | `assessment_already_decided` | 409 | a decision on a settled assessment |
+| `idempotency_key_conflict` | 409 | an `Idempotency-Key` reused on `POST /v1/assessments` with a different payload (`details.idempotency_key`) |
 | `unknown_clause` | 422 | an `edit` cites a clause absent from the corpus (`details.clause_ids`) |
 | `citation_required` | 422 | an `edit` cites nothing |
 | `invalid_susep_process` / `invalid_value_object` / `verdict_not_permitted` | 422 | a malformed `policy_ref` or `edited` payload |
-| `invalid_request` | 422 | an `edit` without a payload, a non-`edit` carrying one, bad paging |
+| `invalid_request` | 422 | an `edit` without a payload, a non-`edit` carrying one, bad paging, or a blank / > 255-char `Idempotency-Key` |
 | `request_validation_error` | 422 | the body failed schema validation (`details.errors`) |
 | `orchestrator_contract_error` | 502 | `resume` did not finish (a bad `start` is a `failed` job, not an error here) |
 | `internal_error` | 500 | anything unexpected — logged, no traceback in the body |

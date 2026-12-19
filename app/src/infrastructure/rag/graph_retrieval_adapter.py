@@ -16,8 +16,10 @@ Flow, per ``retrieve`` call:
 3. keep the top ``k``;
 4. optional exclusion co-retrieval -- reuse the real [infrastructure.rag.
    exclusion_co_retrieval.ExclusionCoRetrievalRetriever] over the reranked
-   ranking; an injected exclusion clause carries ``score = 0.0`` (co-retrieval
-   never re-scores, so rank-1 -- the gate's signal -- is unchanged);
+   ranking; an injected exclusion clause that never ran through the
+   cross-encoder carries ``score = None`` and
+   ``retrieval_source = "exclusion_co_retrieval"`` (co-retrieval never
+   re-scores, so rank-1 -- the gate's signal -- is unchanged);
 5. hydrate each surviving id into a [RetrievedClause] from the chunk corpus.
 
 Needs a live [infrastructure.rag.hybrid_retriever.HybridRetriever] (Postgres +
@@ -40,6 +42,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Protocol
 
+from domain.citation import RetrievalSource
 from domain.clause_classification import ClauseType
 from infrastructure.rag.exclusion_co_retrieval import ClauseGraph
 from infrastructure.rag.exclusion_co_retrieval import (
@@ -50,8 +53,6 @@ from infrastructure.rag.reranker import Reranker
 from infrastructure.rag.reranker_config import RERANK_CANDIDATE_DEPTH
 from infrastructure.rag.retrieval_filter import RetrievalFilter
 from infrastructure.rag.retrieved_clause import RetrievedClause
-
-_INJECTED_CLAUSE_SCORE = 0.0
 
 
 class _FilterableBase(Protocol):
@@ -287,12 +288,28 @@ class GraphRetrievalAdapter:
             )
 
             return [
-                self._hydrate(cid, score_by_id.get(cid, _INJECTED_CLAUSE_SCORE))
+                self._hydrate(
+                    cid,
+                    score=score_by_id[cid],
+                    retrieval_source="rerank",
+                )
+                if cid in score_by_id
+                else self._hydrate(
+                    cid,
+                    score=None,
+                    retrieval_source="exclusion_co_retrieval",
+                )
                 for cid in final_ids
                 if cid in self._clause_index
             ]
 
-    def _hydrate(self, clause_id: str, score: float) -> RetrievedClause:
+    def _hydrate(
+        self,
+        clause_id: str,
+        *,
+        score: float | None,
+        retrieval_source: RetrievalSource,
+    ) -> RetrievedClause:
         """Build a [RetrievedClause] from the clause index (caller guards presence)."""
         indexed = self._clause_index[clause_id]
         return RetrievedClause(
@@ -302,4 +319,5 @@ class GraphRetrievalAdapter:
             clause_type=indexed.clause_type,
             excerpt=indexed.excerpt,
             score=score,
+            retrieval_source=retrieval_source,
         )

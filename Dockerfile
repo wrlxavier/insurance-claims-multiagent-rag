@@ -31,6 +31,10 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-install-project --no-default-groups --group embed
 
+# Includes the vendored `Alibaba-NLP/new-impl` architecture modules (~66 KB)
+# under `app/src/infrastructure/rag/_vendored/alibaba_new_impl/` so runtime
+# model loading uses `trust_remote_code=False` without baking the ~1.2 GB
+# model weights (which stay in compose's `hf_cache` volume) into this image.
 COPY app/src ./app/src
 COPY scripts ./scripts
 COPY alembic ./alembic

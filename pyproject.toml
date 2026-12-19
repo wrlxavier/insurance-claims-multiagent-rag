@@ -75,10 +75,9 @@ dev = [
 #
 # transformers is held in the 4.4x line: gte-multilingual-base and
 # gte-multilingual-reranker-base both declare transformers_version 4.39.1 in
-# config.json, and their shared `trust_remote_code` RoPE modelling code
-# (Alibaba-NLP/new-impl) raises IndexError on transformers >=5 /
-# sentence-transformers >=4. Pinned to a tested-compatible window; the lockfile
-# is the exact pin.
+# config.json, and their shared vendored `Alibaba-NLP/new-impl` RoPE modelling
+# code raises IndexError on transformers >=5 / sentence-transformers >=4.
+# Pinned to a tested-compatible window; the lockfile is the exact pin.
 embed = [
     "sentence-transformers>=3.0,<3.5",
     "transformers>=4.39,<4.46",
@@ -115,6 +114,10 @@ exclude = [
     ".tox",
     ".ai_context",
     "notebooks/scratch/",
+    # Verbatim upstream snapshot of Alibaba-NLP/new-impl (verified by SHA-256
+    # in tests/unit/infrastructure/rag/test_new_impl_registry.py).
+    "app/src/infrastructure/rag/_vendored/alibaba_new_impl/configuration.py",
+    "app/src/infrastructure/rag/_vendored/alibaba_new_impl/modeling.py",
     # "__init__.py",  # it will be excluded via per-file-ignores
 ]
 
@@ -168,7 +171,12 @@ line-ending = "auto"
 [tool.mypy]
 files = ["app/src", "tests", "scripts"]
 mypy_path = "app/src"
-exclude = ["build/", "notebooks/scratch/"]
+exclude = [
+    "build/",
+    "notebooks/scratch/",
+    "app/src/infrastructure/rag/_vendored/alibaba_new_impl/configuration.py",
+    "app/src/infrastructure/rag/_vendored/alibaba_new_impl/modeling.py",
+]
 strict = true
 warn_unused_configs = true
 plugins = ["pydantic.mypy"]
@@ -184,6 +192,7 @@ module = [
     # Optional `embed` dependency group -- not installed in the default env that
     # `make typecheck` / CI run against.
     "sentence_transformers.*",
+    "torch.*",
     # transformers ships no py.typed marker either -- the optional runtime
     # prompt-injection classifier's only import from it ([M5-08 Appendix]).
     "transformers.*",
@@ -196,6 +205,16 @@ module = [
     "snowballstemmer.*",
 ]
 ignore_missing_imports = true
+
+# Verbatim upstream snapshot of Alibaba-NLP/new-impl (verified by SHA-256 in
+# tests/unit/infrastructure/rag/test_new_impl_registry.py). Excluded from
+# strict typing while still resolved as importable modules by new_impl_registry.
+[[tool.mypy.overrides]]
+module = [
+    "infrastructure.rag._vendored.alibaba_new_impl.configuration",
+    "infrastructure.rag._vendored.alibaba_new_impl.modeling",
+]
+ignore_errors = true
 
 # scripts/draft_golden_questions_casco.py and
 # scripts/finalize_golden_set_from_review.py import these sibling script

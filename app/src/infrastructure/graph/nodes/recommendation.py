@@ -35,20 +35,16 @@ a deterministic template stands in -- the node never raises (it is the terminal
 consolidation point).
 """
 
-import time
-from collections.abc import Callable
 from typing import Any, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
-from application.use_cases.llm_retry_defaults import (
-    DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-)
 from domain.verdict import Verdict
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_metadata import model_version, token_usage
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.recommendation import build_recommendation_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.schemas import RecommendationOutput
@@ -60,7 +56,6 @@ from infrastructure.graph.state import (
     ConsistencySignal,
     ExtractedEntities,
     Recommendation,
-    TokenUsage,
 )
 
 # Confidence ceilings -- product behaviour, defined and tested in code (like
@@ -193,7 +188,8 @@ def recommendation(
         node="recommendation",
         action="consolidate",
         model=model,
-        token_usage=_token_usage(raw_message),
+        model_version=None if model is None else model_version(raw_message),
+        token_usage=token_usage(raw_message),
         confidence=confidence,
         node_input=(
             f"posture={posture} verdict={effective_verdict.value} "
@@ -277,7 +273,7 @@ def _draft_justification(
     """Ask the fast model for the prose paragraph; degrade to ``""`` on failure.
 
     Returns ``(justification, raw_message, llm_failed)``. A transient failure is
-    retried inside ``_invoke_with_retry``; if it still fails, or the response
+    retried inside ``invoke_with_retry``; if it still fails, or the response
     does not parse (or is blank), the caller falls back to a deterministic
     template rather than raising.
     """
@@ -291,7 +287,7 @@ def _draft_justification(
         HumanMessage(wrap_untrusted("claim_narrative", raw_claim_text)),
     ]
     try:
-        result = _invoke_with_retry(structured, messages)
+        result = invoke_with_retry(structured, messages)
     except Exception:  # noqa: BLE001 - a terminal node degrades, it does not fail
         return "", None, True
 
@@ -321,49 +317,3 @@ def _fallback_justification(
     if posture == _POSTURE_CLAIMANT_GAPS and missing_information:
         parts.append("Informações pendentes: " + ", ".join(missing_information) + ".")
     return " ".join(parts)
-
-
-def _invoke_with_retry(
-    chain: Runnable[Any, Any],
-    messages: list[Any],
-    *,
-    max_attempts: int = DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-    delay_seconds: float = DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    """Invoke ``chain``, retrying a transient failure before re-raising.
-
-    Same shape as ``nodes.consistency._invoke_with_retry`` (kept module-local
-    per the [M4-01b] node convention). The caller turns the final re-raise into
-    a deterministic-only justification -- this node, like consistency, proceeds
-    without the model.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            return cast(dict[str, object], chain.invoke(messages))
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
-            last_exc = exc
-            if attempt < max_attempts:
-                sleep(delay_seconds)
-    assert last_exc is not None
-    raise last_exc
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

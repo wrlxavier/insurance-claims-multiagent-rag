@@ -32,23 +32,26 @@ EMBEDDING_MODEL_ID = "Alibaba-NLP/gte-multilingual-base"
 # re-upload cannot silently change the model weights behind an already-published
 # number. Commit last modified 2025-07-05; re-confirm before bumping.
 #
-# Caveat (found when the real embedder landed, see docs/EMBEDDINGS.md): the
-# ``trust_remote_code`` modelling code is loaded from ``Alibaba-NLP/new-impl`` at
-# *its* ``main`` -- HF's ``repo--module`` auto_map form does not pin it to this
-# revision. The pinned ``transformers`` version (the ``embed`` group holds it to
-# the 4.4x line) is what actually stabilises that RoPE code path today.
+# The custom ``new`` architecture referenced by ``config.json``'s ``auto_map``
+# (``Alibaba-NLP/new-impl``) is vendored locally under
+# ``infrastructure.rag._vendored.alibaba_new_impl`` from a verified commit and
+# registered via ``infrastructure.rag.new_impl_registry.register_new_impl()``
+# before loading, so no remote code is fetched from ``Alibaba-NLP/new-impl``'s
+# mutable ``main`` branch. The ``embed`` group's ``transformers`` pin (4.4x
+# line) stabilises that vendored RoPE code path.
 EMBEDDING_MODEL_REVISION = "9bbca17d9273fd0d03d5725c7a4b0f6b45142062"
 
 # Model card: 768-dim output, 8192-token context window.
 EMBEDDING_DIMENSIONS = 768
 EMBEDDING_MAX_INPUT_TOKENS = 8192
 
-# gte-multilingual-base ships a custom ``NewModel`` architecture, so
-# sentence-transformers / transformers must load it with
-# ``trust_remote_code=True``. Safe here because the code is fetched at the
-# pinned revision above, not from a moving branch. Consumed by the
-# embedding-pipeline PR, recorded now alongside the rest of the contract.
-EMBEDDING_TRUST_REMOTE_CODE = True
+# gte-multilingual-base uses the custom ``NewModel`` architecture, which is
+# vendored locally and registered in ``transformers``' auto registries before
+# model load (see ``infrastructure.rag.new_impl_registry``). Keeping
+# ``trust_remote_code=False`` prevents Hugging Face from downloading or
+# executing mutable code from ``Alibaba-NLP/new-impl``. Security-sensitive --
+# a code constant, never `.env`-flippable.
+EMBEDDING_TRUST_REMOTE_CODE = False
 
 
 class DistanceMetric(StrEnum):

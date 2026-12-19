@@ -8,7 +8,7 @@ import re
 
 import pytest
 from pgvector.sqlalchemy import HALFVEC
-from sqlalchemy import CheckConstraint, DateTime, Table
+from sqlalchemy import CheckConstraint, DateTime, Table, UniqueConstraint
 
 from application.assessment_job import JobStatus
 from application.assessment_record import AssessmentStatus
@@ -345,3 +345,19 @@ def test_assessment_job_indexes_status_and_claim_id() -> None:
         "ix_assessment_job_status",
         "ix_assessment_job_claim_id",
     }
+
+
+@pytest.mark.unit
+def test_assessment_job_idempotency_columns_and_constraints() -> None:
+    assert _JOB_TABLE.c.idempotency_key.nullable is True
+    assert _JOB_TABLE.c.request_hash.nullable is True
+
+    unique_names = {
+        str(c.name) for c in _JOB_TABLE.constraints if isinstance(c, UniqueConstraint)
+    }
+    assert "uq_assessment_job_idempotency_key" in unique_names
+
+    check_names = {
+        str(c.name) for c in _JOB_TABLE.constraints if isinstance(c, CheckConstraint)
+    }
+    assert "ck_assessment_job_idempotency_key_paired_with_hash" in check_names

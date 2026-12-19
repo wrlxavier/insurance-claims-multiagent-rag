@@ -379,8 +379,8 @@ id it matches is the one a `Citation` carries.
 
 `AssessmentJobRow` (`models.py`) is the persistence side of
 `application.assessment_job.AssessmentJob` — the queued-run lifecycle a caller
-polls. Migration `20260904_01`; mapper in
-`infrastructure.database.assessment_job_mapper`.
+polls. Migration `20260904_01` (extended with idempotency columns in
+`20261219_01`); mapper in `infrastructure.database.assessment_job_mapper`.
 
 - Column per field. `status` is `TEXT` + a named `CHECK` against `JobStatus`
   (`pending` / `running` / `succeeded` / `failed`), tied back to the enum by
@@ -389,6 +389,14 @@ polls. Migration `20260904_01`; mapper in
   `assessment.citations`. `raw_text` / `policy_ref` / `submitted_at` are what a
   worker needs to rebuild the domain `Claim` after a retry or a redelivery;
   `submitted_at` is stamped once so a retry keeps the same loss-date baseline.
+- `idempotency_key` and `request_hash` (migration `20261219_01`) are nullable
+  `TEXT` columns supporting optional `Idempotency-Key` deduplication on
+  `POST /v1/assessments`. A `UNIQUE` constraint (`uq_assessment_job_idempotency_key`)
+  allows unlimited `NULL` rows while guaranteeing uniqueness across all
+  non-`NULL` keys (used with `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING`
+  for race-free deduplication), and a named `CHECK`
+  (`ck_assessment_job_idempotency_key_paired_with_hash`) enforces that the key
+  and SHA-256 request fingerprint are always set or unset together.
 - Indexed on `status` (the worker scans for `pending`) and `claim_id` (what a
   human searches by). Not on `created_at` — jobs are not listed newest-first.
 - **No foreign key to `assessment`.** The job row is created before any

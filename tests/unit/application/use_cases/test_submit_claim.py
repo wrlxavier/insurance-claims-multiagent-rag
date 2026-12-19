@@ -9,12 +9,15 @@ import pytest
 
 from application.assessment_job import AssessmentJob, JobStatus
 from application.assessment_record import AssessmentRecord
-from application.use_cases.submit_claim import SubmitClaim
+from application.errors import IdempotencyKeyConflictError
+from application.use_cases.submit_claim import MAX_IDEMPOTENCY_KEY_LENGTH, SubmitClaim
+from domain.susep_process import SusepProcess
 from tests.unit.application.fakes import (
     FIXED_NOW,
     SUSEP,
     FakeAssessmentQueue,
     FixedClock,
+    InMemoryUnitOfWork,
     NaiveClock,
     SequentialIds,
     make_uow_factory,
@@ -131,3 +134,213 @@ def test_the_job_is_committed_before_it_is_enqueued() -> None:
     submit_claim(raw_text=_NARRATIVE)
 
     assert seen == [True]
+
+
+@pytest.mark.unit
+def test_resubmitting_same_claim_id_without_key_creates_new_assessment_run() -> None:
+    """Duplicate claim_id without a key is intentional re-assessment history."""
+    submit_claim, job_store, queue = _build()
+
+    first = submit_claim(raw_text=_NARRATIVE, claim_id="CLAIM-2026-0007")
+    second = submit_claim(raw_text=_NARRATIVE, claim_id="CLAIM-2026-0007")
+
+    assert first.claim_id == second.claim_id == "CLAIM-2026-0007"
+    assert first.assessment_id != second.assessment_id
+    assert set(job_store) == {first.assessment_id, second.assessment_id}
+    assert queue.enqueued == [first.assessment_id, second.assessment_id]
+
+
+@pytest.mark.unit
+def test_idempotency_key_replays_existing_job_without_reenqueueing() -> None:
+    ids = SequentialIds("id")
+    submit_claim, job_store, queue = _build(ids=ids)
+
+    first = submit_claim(
+        raw_text=_NARRATIVE,
+        policy_ref=SUSEP,
+        claim_id="CLAIM-2026-0007",
+        idempotency_key="req-abc-123",
+    )
+    replay = submit_claim(
+        raw_text=_NARRATIVE,
+        policy_ref=SusepProcess.parse("15414610650202459"),
+        claim_id="CLAIM-2026-0007",
+        idempotency_key="  req-abc-123  ",  # trimmed
+    )
+
+    assert replay == first
+    assert first.idempotency_key == "req-abc-123"
+    assert first.request_hash is not None
+    assert len(job_store) == 1
+    assert queue.enqueued == [first.assessment_id]
+    assert ids.issued == ["id-1"]
+
+
+@pytest.mark.unit
+def test_idempotency_key_replay_works_when_claim_id_is_omitted() -> None:
+    ids = SequentialIds("id")
+    submit_claim, job_store, queue = _build(ids=ids)
+
+    first = submit_claim(raw_text=_NARRATIVE, idempotency_key="req-no-claim-id")
+    replay = submit_claim(raw_text=_NARRATIVE, idempotency_key="req-no-claim-id")
+
+    assert replay == first
+    assert len(job_store) == 1
+    assert queue.enqueued == [first.assessment_id]
+    assert ids.issued == ["id-1", "id-2"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "second_kwargs",
+    [
+        {"raw_text": "Outro sinistro.", "policy_ref": SUSEP, "claim_id": "CLAIM-1"},
+        {"raw_text": _NARRATIVE, "policy_ref": None, "claim_id": "CLAIM-1"},
+        {"raw_text": _NARRATIVE, "policy_ref": SUSEP, "claim_id": "CLAIM-2"},
+        {"raw_text": _NARRATIVE, "policy_ref": SUSEP, "claim_id": None},
+    ],
+)
+def test_idempotency_key_conflict_on_mismatched_payload(
+    second_kwargs: dict[str, object],
+) -> None:
+    submit_claim, job_store, queue = _build()
+    first = submit_claim(
+        raw_text=_NARRATIVE,
+        policy_ref=SUSEP,
+        claim_id="CLAIM-1",
+        idempotency_key="req-conflict",
+    )
+
+    with pytest.raises(IdempotencyKeyConflictError) as exc_info:
+        submit_claim(idempotency_key="req-conflict", **second_kwargs)  # type: ignore[arg-type]
+
+    assert exc_info.value.idempotency_key == "req-conflict"
+    assert list(job_store) == [first.assessment_id]
+    assert queue.enqueued == [first.assessment_id]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "bad_key",
+    ["", "   ", "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1)],
+)
+def test_invalid_idempotency_key_is_rejected_before_persisting(bad_key: str) -> None:
+    submit_claim, job_store, queue = _build()
+
+    with pytest.raises(ValueError, match="Idempotency-Key"):
+        submit_claim(raw_text=_NARRATIVE, idempotency_key=bad_key)
+
+    assert job_store == {}
+    assert queue.enqueued == []
+
+
+@pytest.mark.unit
+def test_distinct_idempotency_keys_for_same_claim_id_create_distinct_runs() -> None:
+    submit_claim, job_store, queue = _build()
+
+    first = submit_claim(
+        raw_text=_NARRATIVE, claim_id="CLAIM-2026-0007", idempotency_key="run-1"
+    )
+    second = submit_claim(
+        raw_text=_NARRATIVE, claim_id="CLAIM-2026-0007", idempotency_key="run-2"
+    )
+
+    assert first.assessment_id != second.assessment_id
+    assert len(job_store) == 2
+    assert queue.enqueued == [first.assessment_id, second.assessment_id]
+
+
+@pytest.mark.unit
+def test_concurrent_race_on_idempotency_key_returns_winner_without_enqueue() -> None:
+    """Simulate a concurrent insert landing between lookup and add_if_absent."""
+    job_store: dict[str, AssessmentJob] = {}
+    record_store: dict[str, AssessmentRecord] = {}
+    queue = FakeAssessmentQueue()
+
+    first_submit = SubmitClaim(
+        clock=FixedClock(),
+        queue=queue,
+        uow_factory=make_uow_factory(record_store, None, job_store),
+        new_id=SequentialIds("winner"),
+    )
+    winner = first_submit(
+        raw_text=_NARRATIVE, claim_id="CLAIM-RACE", idempotency_key="race-key"
+    )
+    assert queue.enqueued == [winner.assessment_id]
+
+    class _RacingUoW(InMemoryUnitOfWork):
+        def __enter__(self) -> InMemoryUnitOfWork:
+            super().__enter__()
+            real_jobs = self.jobs
+
+            class _RacingJobs:
+                def add(self, job: AssessmentJob) -> None:
+                    real_jobs.add(job)
+
+                def add_if_absent(
+                    self, job: AssessmentJob
+                ) -> tuple[AssessmentJob, bool]:
+                    return real_jobs.add_if_absent(job)
+
+                def update(self, job: AssessmentJob) -> None:
+                    real_jobs.update(job)
+
+                def get(self, assessment_id: str) -> AssessmentJob | None:
+                    return real_jobs.get(assessment_id)
+
+                def get_by_idempotency_key(
+                    self, idempotency_key: str
+                ) -> AssessmentJob | None:
+                    return None  # stale pre-check before concurrent commit
+
+            self.jobs = _RacingJobs()
+            return self
+
+    racing_submit = SubmitClaim(
+        clock=FixedClock(),
+        queue=queue,
+        uow_factory=lambda: _RacingUoW(record_store, None, job_store),
+        new_id=SequentialIds("loser"),
+    )
+
+    replayed = racing_submit(
+        raw_text=_NARRATIVE, claim_id="CLAIM-RACE", idempotency_key="race-key"
+    )
+    assert replayed == winner
+    assert queue.enqueued == [winner.assessment_id]
+
+    with pytest.raises(IdempotencyKeyConflictError):
+        racing_submit(
+            raw_text="Different narrative.",
+            claim_id="CLAIM-RACE",
+            idempotency_key="race-key",
+        )
+    assert queue.enqueued == [winner.assessment_id]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"idempotency_key": "k1", "request_hash": None},
+        {"idempotency_key": None, "request_hash": "a" * 64},
+        {"idempotency_key": "   ", "request_hash": "a" * 64},
+        {"idempotency_key": "k1", "request_hash": "   "},
+    ],
+)
+def test_assessment_job_rejects_unpaired_or_blank_idempotency_fields(
+    overrides: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError):
+        AssessmentJob(
+            assessment_id="a1",
+            claim_id="c1",
+            raw_text=_NARRATIVE,
+            policy_ref=None,
+            submitted_at=FIXED_NOW,
+            status=JobStatus.PENDING,
+            attempts=0,
+            created_at=FIXED_NOW,
+            updated_at=FIXED_NOW,
+            **overrides,  # type: ignore[arg-type]
+        )

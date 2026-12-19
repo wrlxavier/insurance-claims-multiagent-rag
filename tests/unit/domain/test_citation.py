@@ -28,11 +28,11 @@ def test_accepts_a_full_citation() -> None:
 
     assert citation.clause_type is ClauseType.COVERAGE
     assert citation.relevance_score == 0.83
+    assert citation.retrieval_source == "rerank"
 
 
 @pytest.mark.unit
-def test_relevance_score_defaults_to_zero() -> None:
-    # A structurally co-retrieved exclusion the ranker missed carries 0.0.
+def test_relevance_score_defaults_to_none_and_source_to_rerank() -> None:
     citation = Citation(
         clause_id="c1",
         document_id="1",
@@ -41,7 +41,20 @@ def test_relevance_score_defaults_to_zero() -> None:
         excerpt="Estao excluidos os eventos decorrentes de...",
     )
 
-    assert citation.relevance_score == 0.0
+    assert citation.relevance_score is None
+    assert citation.retrieval_source == "rerank"
+
+
+@pytest.mark.unit
+def test_accepts_co_retrieved_exclusion_with_null_score() -> None:
+    citation = _citation(
+        clause_type=ClauseType.EXCLUSION,
+        relevance_score=None,
+        retrieval_source="exclusion_co_retrieval",
+    )
+
+    assert citation.relevance_score is None
+    assert citation.retrieval_source == "exclusion_co_retrieval"
 
 
 @pytest.mark.unit
@@ -55,6 +68,23 @@ def test_rejects_an_empty_string_field(field: str) -> None:
 def test_rejects_a_negative_relevance_score() -> None:
     with pytest.raises(ValueError):
         _citation(relevance_score=-0.1)
+
+
+@pytest.mark.unit
+def test_rejects_an_invalid_retrieval_source() -> None:
+    with pytest.raises(ValueError):
+        _citation(retrieval_source="hybrid")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("score", [0.0, 0.5])
+def test_rejects_co_retrieved_exclusion_with_a_score(score: float) -> None:
+    with pytest.raises(ValueError):
+        _citation(
+            clause_type=ClauseType.EXCLUSION,
+            relevance_score=score,
+            retrieval_source="exclusion_co_retrieval",
+        )
 
 
 @pytest.mark.unit

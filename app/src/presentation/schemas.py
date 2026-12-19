@@ -7,7 +7,9 @@ that speaks JSON, so it is the one place Pydantic is allowed (``domain`` and
 
 Citations are structured objects here, never prose (a DoD item): ``clause_id``,
 ``document_id``, ``susep_process``, ``clause_type``, ``excerpt``,
-``relevance_score``. Enums are rendered as their string values.
+``relevance_score`` (``null`` for co-retrieved exclusions that never ran through
+the cross-encoder), and ``retrieval_source``. Enums are rendered as their string
+values.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from pydantic import BaseModel, Field
 
 _VERDICTS = Literal["compatible", "incompatible", "insufficient_information"]
 _DECISIONS = Literal["approve", "edit", "reject"]
+_RETRIEVAL_SOURCES = Literal["rerank", "exclusion_co_retrieval"]
 # The lifecycle a caller polls ([M5-05]): `pending` / `running` while the queued
 # run is in flight, `failed` if it dead-lettered, then `awaiting_review` /
 # `decided` once the graph has produced a recommendation.
@@ -37,7 +40,8 @@ class CitationSchema(BaseModel):
     susep_process: str
     clause_type: str
     excerpt: str
-    relevance_score: float
+    relevance_score: float | None
+    retrieval_source: _RETRIEVAL_SOURCES
 
 
 class ConsistencyFlagSchema(BaseModel):
@@ -158,7 +162,8 @@ class CitationInput(BaseModel):
     susep_process: str
     clause_type: str
     excerpt: str
-    relevance_score: float = 0.0
+    relevance_score: float | None = None
+    retrieval_source: _RETRIEVAL_SOURCES = "rerank"
 
 
 class EditedAssessmentPayload(BaseModel):

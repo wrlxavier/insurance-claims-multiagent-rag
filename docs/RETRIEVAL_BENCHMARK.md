@@ -218,22 +218,25 @@ measured result, not an argument.
 `make build-index` rebuilds the full searchable index from `data/policies/raw/`:
 
 ```
-build/parsed_clauses.jsonl (make parse)  →  build-chunks  →  check-embedding-input-length
-  →  migrate  →  load-chunks  →  embed-chunks
+build/parsed_clauses.jsonl (make parse)  →  build/chunks.jsonl (make build-chunks, order-only)
+  →  check-embedding-input-length  →  migrate  →  load-chunks  →  embed-chunks
 ```
 
 It needs the same environment as `make parse` — the `LLM_*` keys in `.env` (the
 clause classifier) and Tesseract (OCR for the two text-layer-less documents) —
-plus a running Postgres. The `build/parsed_clauses.jsonl` prerequisite is a
-**file target**, so the expensive parse stage (OCR + LLM classification + the
-vision boundary pass) is **skipped when the parsed corpus is already present**;
-`build-chunks` still runs but is served from the classification cache, `migrate`
-is idempotent, `load-chunks` is an idempotent upsert by `chunk_id`, and
-`embed-chunks` exits before loading the model when no vector is missing — so a
-re-run of `make build-index` is cheap. `make fetch-corpus-artifacts` (the
-pre-built corpus + LLM caches, committed as `dist/corpus-artifacts.tar.gz`)
-provides `build/parsed_clauses.jsonl` for inspection, but `build-chunks` still
-constructs the classifier, so `LLM_*` must be set even then.
+plus a running Postgres. Both `build/parsed_clauses.jsonl` and
+`build/chunks.jsonl` are **file targets**, so the parse and chunk stages are
+**skipped when those artifacts are already present** (e.g. after
+`make fetch-corpus-artifacts`, which ships `build/parsed_clauses.*`,
+`build/chunks.*`, `build/chunks_manifest.json`, and `data/cache/clause_trees/`).
+`build/chunks.jsonl` declares `build/parsed_clauses.jsonl` as an order-only
+prerequisite so tarball extraction mtimes (`chunks.jsonl` unpacks before
+`parsed_clauses.jsonl` alphabetically) do not trigger a spurious rebuild; if you
+intentionally update `build/parsed_clauses.jsonl`, run `make build-chunks`
+explicitly. `migrate` is idempotent, `load-chunks` is an idempotent upsert by
+`chunk_id`, and `embed-chunks` exits before loading the model when no vector is
+missing — so a re-run of `make build-index` is cheap and requires no `LLM_*`
+credentials or Tesseract once the release artifacts are fetched.
 
 `make build-index` stops at the **embedded, queryable Postgres table** (exact
 `<=>` search over the filtered partition). It does **not** create the HNSW index

@@ -43,8 +43,16 @@ class _FakeCrossEncoder:
         return [float(len(passage)) for _query, passage in pairs]
 
 
-def _install_fake(monkeypatch: pytest.MonkeyPatch) -> list[_FakeCrossEncoder]:
+def _install_fake(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    events: list[str] | None = None,
+) -> list[_FakeCrossEncoder]:
     created: list[_FakeCrossEncoder] = []
+
+    def fake_register() -> None:
+        if events is not None:
+            events.append("register_new_impl")
 
     def factory(
         model_id: str,
@@ -54,6 +62,8 @@ def _install_fake(monkeypatch: pytest.MonkeyPatch) -> list[_FakeCrossEncoder]:
         max_length: int,
         device: str | None,
     ) -> _FakeCrossEncoder:
+        if events is not None:
+            events.append("CrossEncoder")
         model = _FakeCrossEncoder(
             model_id,
             revision=revision,
@@ -64,6 +74,10 @@ def _install_fake(monkeypatch: pytest.MonkeyPatch) -> list[_FakeCrossEncoder]:
         created.append(model)
         return model
 
+    monkeypatch.setattr(
+        "infrastructure.rag.cross_encoder_reranker.register_new_impl",
+        fake_register,
+    )
     monkeypatch.setitem(
         sys.modules,
         "sentence_transformers",
@@ -94,14 +108,16 @@ def test_missing_dependency_raises_a_pointed_error(
 def test_loads_the_pinned_model_and_scores_pairs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    created = _install_fake(monkeypatch)
+    events: list[str] = []
+    created = _install_fake(monkeypatch, events=events)
 
     reranker = CrossEncoderReranker(device="cpu")
 
+    assert events == ["register_new_impl", "CrossEncoder"]
     assert created[0].init_kwargs == {
         "model_id": RERANKER_MODEL_ID,
         "revision": RERANKER_MODEL_REVISION,
-        "trust_remote_code": True,
+        "trust_remote_code": False,
         "max_length": 8192,
     }
     assert reranker.device == "cpu"

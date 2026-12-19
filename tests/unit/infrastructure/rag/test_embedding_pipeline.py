@@ -6,15 +6,23 @@ database-backed half (the resumable cursor, the write path, the interrupt/
 resume proof) is covered in tests/integration/test_chunk_embedding.py.
 """
 
+import builtins
 import hashlib
 import math
+import sys
+import types
 from collections.abc import Sequence
 
 import pytest
 
 from application.use_cases.llm_retry_defaults import DEFAULT_LLM_RETRY_MAX_ATTEMPTS
 from infrastructure.rag.embedding_config import EMBEDDING_DIMENSIONS, format_passage
-from infrastructure.rag.embedding_pipeline import _embed_with_retry, embed_batches
+from infrastructure.rag.embedding_pipeline import (
+    _cuda_oom_error_types,
+    _embed_with_retry,
+    _empty_cuda_cache,
+    embed_batches,
+)
 
 
 def _unit_vector(text: str) -> list[float]:
@@ -137,3 +145,199 @@ def test_embed_batches_propagates_an_exhausted_retry() -> None:
                 sleep=lambda _: None,
             )
         )
+
+
+class _FakeCudaOomError(RuntimeError):
+    """Stand-in for ``torch.cuda.OutOfMemoryError`` (no torch import)."""
+
+
+class _OomAboveBatchEmbedder:
+    """Raises ``_FakeCudaOomError`` whenever a call exceeds ``max_batch``."""
+
+    def __init__(self, *, max_batch: int, allow_cpu_fallback: bool = False) -> None:
+        self._max_batch = max_batch
+        self._allow_cpu_fallback = allow_cpu_fallback
+        self.device = "cuda:0"
+        self.call_sizes: list[int] = []
+        self.fallback_calls = 0
+
+    def fallback_to_cpu(self) -> bool:
+        self.fallback_calls += 1
+        if not self._allow_cpu_fallback or self.device == "cpu":
+            return False
+        self.device = "cpu"
+        return True
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.call_sizes.append(len(texts))
+        if self.device != "cpu" and len(texts) > self._max_batch:
+            raise _FakeCudaOomError(f"OOM at batch {len(texts)}")
+        return [_unit_vector(text) for text in texts]
+
+
+@pytest.mark.unit
+def test_retry_bypasses_non_retryable_errors_without_sleeping() -> None:
+    slept: list[float] = []
+    embedder = _OomAboveBatchEmbedder(max_batch=0)
+
+    with pytest.raises(_FakeCudaOomError):
+        _embed_with_retry(
+            embedder,
+            ["a", "b"],
+            sleep=slept.append,
+            non_retryable=(_FakeCudaOomError,),
+        )
+
+    assert embedder.call_sizes == [2]
+    assert slept == []
+
+
+@pytest.mark.unit
+def test_embed_batches_halves_batch_size_on_oom_and_keeps_reduced_size() -> None:
+    items = [(f"1:{i}", f"clause text {i}") for i in range(66)]
+    embedder = _OomAboveBatchEmbedder(max_batch=1)
+    slept: list[float] = []
+    cleared = 0
+
+    def clear_cache() -> None:
+        nonlocal cleared
+        cleared += 1
+
+    batches = list(
+        embed_batches(
+            items,
+            embedder,
+            batch_size=64,
+            sleep=slept.append,
+            oom_error_types=(_FakeCudaOomError,),
+            empty_cuda_cache=clear_cache,
+        )
+    )
+
+    # First batch halves 64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1; no retries/sleeps.
+    assert embedder.call_sizes[:7] == [64, 32, 16, 8, 4, 2, 1]
+    # Remaining 65 items stay at batch_size=1 without re-trying 64.
+    assert embedder.call_sizes[7:] == [1] * 65
+    assert cleared == 6
+    assert slept == []
+    assert len(batches) == 66
+    merged = {k: v for batch in batches for k, v in batch.items()}
+    assert set(merged) == {chunk_id for chunk_id, _ in items}
+
+
+@pytest.mark.unit
+def test_embed_batches_halves_tail_batch_using_actual_sub_batch_size() -> None:
+    items = [(f"1:{i}", f"text {i}") for i in range(3)]
+    embedder = _OomAboveBatchEmbedder(max_batch=1)
+    cleared = 0
+
+    def clear_cache() -> None:
+        nonlocal cleared
+        cleared += 1
+
+    batches = list(
+        embed_batches(
+            items,
+            embedder,
+            batch_size=64,
+            oom_error_types=(_FakeCudaOomError,),
+            empty_cuda_cache=clear_cache,
+        )
+    )
+
+    assert embedder.call_sizes == [3, 1, 1, 1]
+    assert cleared == 1
+    assert len(batches) == 3
+
+
+@pytest.mark.unit
+def test_embed_batches_falls_back_to_cpu_after_batch_size_one_oom() -> None:
+    items = [(f"1:{i}", f"text {i}") for i in range(5)]
+    embedder = _OomAboveBatchEmbedder(max_batch=0, allow_cpu_fallback=True)
+    cleared = 0
+
+    def clear_cache() -> None:
+        nonlocal cleared
+        cleared += 1
+
+    batches = list(
+        embed_batches(
+            items,
+            embedder,
+            batch_size=4,
+            oom_error_types=(_FakeCudaOomError,),
+            empty_cuda_cache=clear_cache,
+        )
+    )
+
+    # 4 -> 2 -> 1 -> CPU fallback restores configured batch_size=4 -> 4, 1.
+    assert embedder.call_sizes == [4, 2, 1, 4, 1]
+    assert embedder.fallback_calls == 1
+    assert embedder.device == "cpu"
+    assert cleared == 3
+    merged = {k: v for batch in batches for k, v in batch.items()}
+    assert set(merged) == {chunk_id for chunk_id, _ in items}
+
+
+@pytest.mark.unit
+def test_embed_batches_reraises_oom_at_batch_size_one_without_cpu_fallback() -> None:
+    embedder = _OomAboveBatchEmbedder(max_batch=0, allow_cpu_fallback=False)
+
+    with pytest.raises(_FakeCudaOomError):
+        list(
+            embed_batches(
+                [(f"1:{i}", f"text {i}") for i in range(2)],
+                embedder,
+                batch_size=2,
+                oom_error_types=(_FakeCudaOomError,),
+                empty_cuda_cache=lambda: None,
+            )
+        )
+
+    assert embedder.call_sizes == [2, 1]
+    assert embedder.fallback_calls == 1
+    assert embedder.device == "cuda:0"
+
+
+@pytest.mark.unit
+def test_embed_batches_rejects_non_positive_batch_size() -> None:
+    with pytest.raises(ValueError, match="at least 1"):
+        list(embed_batches(_ITEMS, FakeEmbedder(), batch_size=0))
+
+
+@pytest.mark.unit
+def test_torch_helpers_use_lazy_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    cleared = 0
+
+    def empty_cache() -> None:
+        nonlocal cleared
+        cleared += 1
+
+    fake_cuda = types.SimpleNamespace(
+        OutOfMemoryError=_FakeCudaOomError,
+        is_available=lambda: True,
+        empty_cache=empty_cache,
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=fake_cuda))
+
+    assert _cuda_oom_error_types() == (_FakeCudaOomError,)
+    _empty_cuda_cache()
+    assert cleared == 1
+
+
+@pytest.mark.unit
+def test_torch_helpers_no_op_when_torch_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_import = builtins.__import__
+
+    def fake_import(name: str, *args: object, **kwargs: object) -> object:
+        if name == "torch" or name.startswith("torch."):
+            raise ModuleNotFoundError("No module named 'torch'")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    assert _cuda_oom_error_types() == ()
+    _empty_cuda_cache()

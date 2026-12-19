@@ -180,3 +180,49 @@ def test_resume_payload_for_edit_carries_a_flat_recommendation() -> None:
     # the mapping round-trips through the graph twin's validator
     graph_decision = state.HumanDecision.model_validate(payload)
     assert graph_decision.edited_recommendation is not None
+
+
+@pytest.mark.unit
+def test_co_retrieved_exclusion_preserves_null_score_and_source() -> None:
+    co_retrieved = state.Citation(
+        clause_id="doc:11",
+        document_id="doc",
+        susep_process=_SUSEP,
+        clause_type=ClauseType.EXCLUSION,
+        relevance_score=None,
+        retrieval_source="exclusion_co_retrieval",
+        excerpt="Riscos excluidos.",
+    )
+    final_state = {
+        "recommendation": _recommendation(citations=[_state_citation(), co_retrieved]),
+        "audit_trail": [_rec_event()],
+        "context_sufficient": True,
+    }
+
+    result = result_from_final_state(final_state, awaiting_review=True)
+
+    assert result.citations[0].relevance_score == pytest.approx(0.9)
+    assert result.citations[0].retrieval_source == "rerank"
+    assert result.citations[1].relevance_score is None
+    assert result.citations[1].retrieval_source == "exclusion_co_retrieval"
+
+    edited = Assessment(
+        assessment_id="a1",
+        claim_id="c1",
+        verdict=Verdict.INCOMPATIBLE,
+        reasoning="Exclusao aplicavel.",
+        citations=(result.citations[1],),
+        confidence=0.6,
+        recommended_action="Encaminhar.",
+    )
+    decision = HumanDecision(
+        assessment_id="a1",
+        decision=DecisionOutcome.EDIT,
+        decided_at=datetime(2026, 9, 3, tzinfo=UTC),
+        edited_assessment=edited,
+    )
+    graph_decision = state.HumanDecision.model_validate(resume_payload(decision))
+    assert graph_decision.edited_recommendation is not None
+    restored = graph_decision.edited_recommendation.citations[0]
+    assert restored.relevance_score is None
+    assert restored.retrieval_source == "exclusion_co_retrieval"

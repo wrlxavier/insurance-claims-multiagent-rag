@@ -29,6 +29,15 @@ the coincidental digit-ending lines can mislabel it as a TOC page instead.
 ``BOILERPLATE_REMOVAL_VERSION`` feeds the downstream cache key (see
 [infrastructure.parsing.boilerplate_caching]): bump it whenever any
 detection rule here changes, so stale cached output is invalidated.
+
+Cache-versioning impact (#162): changing header/footer stripping (such as
+section-local repeated headings missed by ``HEADER_FOOTER_FREQUENCY_THRESHOLD
+= 0.9``) alters ``ChunkRecord.text`` in ``build/chunks.jsonl``, which changes
+``CachingEmbedder``'s ``sha256(fingerprint · text)`` keys, invalidates
+``m3-embedding-cache-v1``, and requires bumping
+``BOILERPLATE_REMOVAL_VERSION`` plus publishing coordinated corpus and
+embedding cache releases (next ``m1-artifacts-*`` + ``m3-embedding-cache-v2``).
+See ``docs/PARSING.md`` and ``docs/EMBEDDINGS.md``.
 """
 
 import re

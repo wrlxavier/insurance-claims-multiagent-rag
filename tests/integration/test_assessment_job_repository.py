@@ -112,3 +112,62 @@ def test_update_advances_the_lifecycle(db_session: Session) -> None:
     db_session.expunge_all()
 
     assert repo.get("a1") == running
+
+
+def test_round_trips_idempotency_key_and_lookup(db_session: Session) -> None:
+    repo = SqlAlchemyAssessmentJobRepository(db_session)
+    job = _job(idempotency_key="key-1", request_hash="a" * 64)
+    stored, created = repo.add_if_absent(job)
+    db_session.commit()
+    db_session.expunge_all()
+
+    assert created is True
+    assert stored == job
+    assert repo.get("a1") == job
+    assert repo.get_by_idempotency_key("key-1") == job
+    assert repo.get_by_idempotency_key("missing") is None
+
+
+def test_add_if_absent_returns_existing_job_on_conflict_without_aborting_txn(
+    db_session: Session,
+) -> None:
+    repo = SqlAlchemyAssessmentJobRepository(db_session)
+    first = _job(assessment_id="a1", idempotency_key="key-dup", request_hash="a" * 64)
+    second = _job(assessment_id="a2", idempotency_key="key-dup", request_hash="b" * 64)
+
+    _, created_first = repo.add_if_absent(first)
+    db_session.commit()
+
+    existing, created_second = repo.add_if_absent(second)
+    # Transaction stays usable after ON CONFLICT DO NOTHING.
+    db_session.commit()
+
+    assert created_first is True
+    assert created_second is False
+    assert existing == first
+    assert repo.get("a2") is None
+
+
+def test_multiple_jobs_without_idempotency_key_are_allowed(db_session: Session) -> None:
+    repo = SqlAlchemyAssessmentJobRepository(db_session)
+    repo.add(_job(assessment_id="a1", claim_id="c1"))
+    repo.add(_job(assessment_id="a2", claim_id="c1"))
+    db_session.commit()
+
+    assert repo.get("a1") is not None
+    assert repo.get("a2") is not None
+
+
+def test_check_constraint_requires_idempotency_key_and_hash_paired(
+    db_session: Session,
+) -> None:
+    SqlAlchemyAssessmentJobRepository(db_session).add(_job())
+    db_session.flush()
+    with pytest.raises(DBAPIError):
+        db_session.execute(
+            text(
+                "UPDATE assessment_job SET idempotency_key = 'orphan' "
+                "WHERE assessment_id = 'a1'"
+            )
+        )
+    db_session.rollback()

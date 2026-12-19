@@ -20,20 +20,16 @@ When retrieval returned nothing at all the node makes no model call -- there is
 nothing to reason over, so the verdict is ``insufficient_information`` directly.
 """
 
-import time
-from collections.abc import Callable
 from typing import Any, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
-from application.use_cases.llm_retry_defaults import (
-    DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-)
 from domain.verdict import Verdict
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_metadata import model_version, token_usage
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.compatibility import build_compatibility_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.reasoning_format import render_reasoning
@@ -85,6 +81,8 @@ def compatibility(
 
     result, parsed, errors, retries = _invoke_grounded(structured, messages, valid_ids)
 
+    raw_message = result.get("raw")
+
     if errors or parsed is None:
         return _abstain(
             "A avaliação não pôde ser fundamentada nas cláusulas recuperadas após "
@@ -93,7 +91,8 @@ def compatibility(
                 f"ungrounded_after={MAX_GROUNDING_ATTEMPTS} errors={errors[:3]}"
             ),
             model=context.llm_settings.llm_model_reasoning,
-            token_usage=_token_usage(result.get("raw")),
+            resolved_model_version=model_version(raw_message),
+            usage=token_usage(raw_message),
         )
 
     verdict = Verdict(parsed.verdict)
@@ -110,7 +109,8 @@ def compatibility(
         node="compatibility",
         action="assess",
         model=context.llm_settings.llm_model_reasoning,
-        token_usage=_token_usage(result.get("raw")),
+        model_version=model_version(raw_message),
+        token_usage=token_usage(raw_message),
         confidence=parsed.confidence,
         node_input=(
             f"verdict={verdict.value} n_clauses={len(citations)} "
@@ -125,7 +125,8 @@ def _abstain(
     *,
     node_input: str,
     model: str | None = None,
-    token_usage: TokenUsage | None = None,
+    resolved_model_version: str | None = None,
+    usage: TokenUsage | None = None,
 ) -> dict[str, object]:
     """Return an ``insufficient_information`` assessment plus its audit event."""
     assessment = CompatibilityAssessment(
@@ -138,7 +139,8 @@ def _abstain(
         node="compatibility",
         action="assess",
         model=model,
-        token_usage=token_usage,
+        model_version=resolved_model_version,
+        token_usage=usage,
         confidence=_ABSTAIN_CONFIDENCE,
         node_input=node_input[:_NODE_INPUT_PREVIEW_CHARS],
     )
@@ -157,14 +159,14 @@ def _invoke_grounded(
     Returns ``(last_result, parsed, errors, retries)``. ``errors`` is empty on
     success; non-empty (with ``parsed`` the last attempt's output, or ``None``
     if it never parsed) when every attempt stayed ungrounded. Transient
-    provider failures are handled inside ``_invoke_with_retry`` and propagate.
+    provider failures are handled inside ``invoke_with_retry`` and propagate.
     """
     conversation = list(messages)
     last_result: dict[str, object] | None = None
     last_parsed: CompatibilityOutput | None = None
     last_errors: list[str] = []
     for attempt in range(1, max_attempts + 1):
-        result = _invoke_with_retry(chain, conversation)
+        result = invoke_with_retry(chain, conversation)
         parsed = cast("CompatibilityOutput | None", result.get("parsed"))
         errors = _grounding_errors(parsed, valid_ids)
         if not errors:
@@ -212,48 +214,3 @@ def _correction_message(errors: list[str]) -> str:
         "If you cannot ground the assessment in the retrieved clauses, return "
         "verdict insufficient_information. Answer again."
     )
-
-
-def _invoke_with_retry(
-    chain: Runnable[Any, Any],
-    messages: list[Any],
-    *,
-    max_attempts: int = DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-    delay_seconds: float = DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    """Invoke ``chain``, retrying a transient failure before re-raising.
-
-    Same shape as ``nodes.intake._invoke_with_retry`` (kept module-local per the
-    [M4-01b] node convention). A grounding failure is not a transient failure --
-    that is handled by ``_invoke_grounded``, which feeds the errors back.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            return cast(dict[str, object], chain.invoke(messages))
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
-            last_exc = exc
-            if attempt < max_attempts:
-                sleep(delay_seconds)
-    assert last_exc is not None
-    raise last_exc
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

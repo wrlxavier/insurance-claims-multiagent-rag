@@ -23,11 +23,11 @@ help:
 	@echo "  remove-boilerplate - Remove boilerplate from the cached extraction"
 	@echo "  build-clause-tree - Recover the clause tree from the cleaned corpus"
 	@echo "  parse             - Rebuild the parsed-clause corpus under build/"
-	@echo "  build-chunks      - M3-01: chunk the clause tree into build/chunks.{parquet,jsonl} + docs/CHUNKING_REPORT.md"
+	@echo "  build-chunks      - M3-01: chunk the clause tree into build/chunks.{parquet,jsonl} + eval/runs/chunking_report.md"
 	@echo "  check-embedding-input-length - M3-02: tokenise build/chunks.jsonl with the pinned embedding model and check every chunk fits its input window"
 	@echo "  load-chunks       - M3-02: upsert build/chunks.jsonl into the chunk table (idempotent; needs Postgres + make migrate)"
 	@echo "  embed-chunks      - M3-02: embed every chunk still missing a vector with the local sentence-transformers model (depends on load-chunks; runs the optional embed uv group; writes eval/runs/embedding_cost_report.{md,json})"
-	@echo "  build-index       - M3-08: end-to-end reproducible index build: raw PDFs -> parse -> chunk -> Postgres -> embeddings (composes parse/build-chunks/migrate/load-chunks/embed-chunks; needs the same LLM_* env + tesseract as make parse, and a running Postgres; the parse stage is skipped when build/parsed_clauses.jsonl already exists)"
+	@echo "  build-index       - M3-08: end-to-end reproducible index build: raw PDFs -> parse -> chunk -> Postgres -> embeddings (composes parse/build-chunks/migrate/load-chunks/embed-chunks; needs the same LLM_* env + tesseract as make parse, and a running Postgres; skips parse/build-chunks when build/parsed_clauses.jsonl and build/chunks.jsonl already exist -- run make build-chunks explicitly after updating parsed_clauses.jsonl)"
 	@echo "  benchmark-ann-index - M3-02: build the HNSW index against TEST_DATABASE_URL and measure build time, size, exact-vs-ANN latency and filtered result counts (synthetic vectors; writes eval/runs/ann_index_benchmark.{md,json})"
 	@echo "  benchmark-ann-index-real - M3-08: the ANN-earns-its-place A/B on the REAL embeddings in DATABASE_URL - HNSW recall@10 vs exact + latency, all inside a rolled-back transaction (runs the optional embed uv group; writes eval/runs/ann_index_benchmark_real.{md,json})"
 	@echo "  sample-parsing-quality - Draw the M1-08 stratified 50-clause sample"
@@ -151,14 +151,22 @@ embed-chunks: load-chunks
 
 # M3-08: the whole index, reproducibly, from raw PDFs. Needs the same
 # environment as `make parse` (LLM_* in .env, tesseract) plus a running
-# Postgres. The file prerequisite skips the expensive parse stage (OCR + LLM
-# classification + vision escalation) when build/parsed_clauses.jsonl is already
-# there; build-chunks still runs but is cache-served, and load-chunks /
-# embed-chunks are idempotent / short-circuiting, so a re-run is cheap.
+# Postgres. Both file prerequisites skip their upstream stages when the
+# artifacts are already present (e.g. after `make fetch-corpus-artifacts`).
+# `build/chunks.jsonl` uses an order-only prerequisite on
+# `build/parsed_clauses.jsonl` so tarball extraction mtimes (`chunks.jsonl`
+# unpacks alphabetically before `parsed_clauses.jsonl`) never trigger a
+# spurious rebuild. Trade-off: anyone who intentionally updates
+# `build/parsed_clauses.jsonl` later must run `make build-chunks` explicitly.
+# load-chunks / embed-chunks are idempotent / short-circuiting, so a re-run is
+# cheap.
 build/parsed_clauses.jsonl:
 	$(MAKE) parse
 
-build-index: build/parsed_clauses.jsonl build-chunks check-embedding-input-length migrate load-chunks embed-chunks
+build/chunks.jsonl: | build/parsed_clauses.jsonl
+	$(MAKE) build-chunks
+
+build-index: build/parsed_clauses.jsonl build/chunks.jsonl check-embedding-input-length migrate load-chunks embed-chunks
 	@echo "build-index: raw -> parsed clauses -> chunks -> Postgres -> embeddings. Index ready for 'make eval-retrieval-matrix'."
 
 benchmark-ann-index:

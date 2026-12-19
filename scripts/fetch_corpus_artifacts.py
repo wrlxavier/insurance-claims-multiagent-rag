@@ -7,13 +7,16 @@ real wall-clock time -- on the order of hours for the escalation pass alone
 (see ``docs/PARSING.md``'s "Known limitations"). Anyone who only wants to
 inspect the already-published result should not have to pay that cost.
 
-This script downloads a single release asset -- a tarball of the four
-LLM-cost-bearing artifacts (the finished corpus under ``build/``, the two
-LLM classification/escalation caches, and the validation judgment JSONs
-under ``eval/temp/sample_validations/``) -- verifies its checksum, and
-extracts it on top of the existing (gitignored) directory structure. It
-never touches ``data/policies/raw/`` or anything already committed to git,
-and it needs no ``.env``/LLM credentials -- this is a plain download.
+This script downloads a single release asset -- a tarball of the five
+pre-computed corpus artifacts (the finished corpus and chunk files under
+``build/``, the 30 clause-tree ``.parquet`` caches under
+``data/cache/clause_trees/`` so ``make build-chunks`` works without
+Tesseract, the two LLM classification/escalation caches, and the validation
+judgment JSONs under ``eval/temp/sample_validations/``) -- verifies its
+checksum, and extracts it on top of the existing (gitignored) directory
+structure. It never touches ``data/policies/raw/`` or anything already
+committed to git, and it needs no ``.env``/LLM credentials -- this is a plain
+download.
 
 Large-but-cheap-to-regenerate caches (rasterized page images, ~312MB
 combined) are intentionally not part of this bundle: they carry no LLM cost
@@ -41,7 +44,7 @@ GITHUB_REPO = "wrlxavier/insurance-claims-multiagent-rag"
 # artifacts it was built and verified against. Bump this when publishing a
 # new version via `make package-corpus-artifacts` plus a new GitHub Release,
 # per that script's docstring.
-ARTIFACTS_RELEASE_TAG = "m1-artifacts-v1"
+ARTIFACTS_RELEASE_TAG = "m1-artifacts-v2"
 
 ARCHIVE_ASSET_NAME = "corpus-artifacts.tar.gz"
 CHECKSUM_ASSET_NAME = "corpus-artifacts.sha256"

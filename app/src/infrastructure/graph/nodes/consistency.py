@@ -34,8 +34,6 @@ visible in the trail itself: ``action="deterministic_checks"`` (``model`` /
 no model ran) and ``action="semantic_judgement"``.
 """
 
-import time
-from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -43,10 +41,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
-from application.use_cases.llm_retry_defaults import (
-    DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-)
 from infrastructure.graph.consistency_checks import (
     CHECK_AMOUNT_IMPLAUSIBLY_HIGH,
     CHECK_AMOUNT_IMPLAUSIBLY_LOW,
@@ -58,6 +52,8 @@ from infrastructure.graph.consistency_checks import (
     run_deterministic_checks,
 )
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_metadata import model_version, token_usage
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.consistency import build_consistency_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.schemas import ConsistencyOutput
@@ -67,7 +63,6 @@ from infrastructure.graph.state import (
     ConsistencyReport,
     ConsistencySignal,
     ExtractedEntities,
-    TokenUsage,
 )
 
 _NODE_INPUT_PREVIEW_CHARS = 200
@@ -89,21 +84,22 @@ def consistency(state: ClaimState, runtime: Runtime[GraphContext]) -> dict[str, 
     deterministic = run_deterministic_checks(
         entities, missing_information, now=datetime.now(UTC)
     )
-    llm_signals, raw_message, llm_failed = _semantic_signals(
-        context, state["raw_claim_text"], entities
-    )
-
-    report = ConsistencyReport(signals=[*deterministic, *llm_signals])
     deterministic_event = AuditEvent(
         node="consistency",
         action="deterministic_checks",
         node_input=_describe_deterministic(deterministic),
     )
+    llm_signals, raw_message, llm_failed = _semantic_signals(
+        context, state["raw_claim_text"], entities
+    )
+
+    report = ConsistencyReport(signals=[*deterministic, *llm_signals])
     semantic_event = AuditEvent(
         node="consistency",
         action="semantic_judgement",
         model=None if llm_failed else context.llm_settings.llm_model_fast,
-        token_usage=_token_usage(raw_message),
+        model_version=None if llm_failed else model_version(raw_message),
+        token_usage=token_usage(raw_message),
         node_input=f"signals={len(llm_signals)} llm_failed={llm_failed}",
     )
     return {
@@ -120,7 +116,7 @@ def _semantic_signals(
     """Call the fast model for the judgement leg; degrade to ``[]`` on failure.
 
     Returns ``(signals, raw_message, llm_failed)``. A transient failure is
-    retried inside ``_invoke_with_retry``; if it still fails, or the response
+    retried inside ``invoke_with_retry``; if it still fails, or the response
     does not parse, the node proceeds with the deterministic signals alone
     rather than raising.
     """
@@ -132,7 +128,7 @@ def _semantic_signals(
         HumanMessage(wrap_untrusted("claim_narrative", raw_claim_text)),
     ]
     try:
-        result = _invoke_with_retry(structured, messages)
+        result = invoke_with_retry(structured, messages)
     except Exception:  # noqa: BLE001 - a signalling node degrades, it does not fail
         return [], None, True
 
@@ -165,49 +161,3 @@ def _describe_deterministic(signals: list[ConsistencySignal]) -> str:
     }
     parts = " ".join(f"{name}={count}" for name, count in tally.items())
     return f"signals={len(signals)} {parts}"[:_NODE_INPUT_PREVIEW_CHARS]
-
-
-def _invoke_with_retry(
-    chain: Runnable[Any, Any],
-    messages: list[Any],
-    *,
-    max_attempts: int = DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-    delay_seconds: float = DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    """Invoke ``chain``, retrying a transient failure before re-raising.
-
-    Same shape as ``nodes.intake._invoke_with_retry`` (kept module-local per the
-    [M4-01b] node convention). The caller turns the final re-raise into a
-    deterministic-only result -- this node, like clarification, can proceed
-    without the model.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            return cast(dict[str, object], chain.invoke(messages))
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
-            last_exc = exc
-            if attempt < max_attempts:
-                sleep(delay_seconds)
-    assert last_exc is not None
-    raise last_exc
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

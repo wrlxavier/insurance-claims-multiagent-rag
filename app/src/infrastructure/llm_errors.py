@@ -28,7 +28,11 @@ is walked.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import openai
+
+from application.use_cases.run_assessment import sanitize_failure_message
 
 _TRANSIENT_TYPES: tuple[type[BaseException], ...] = (
     openai.RateLimitError,
@@ -58,3 +62,40 @@ def is_transient_llm_error(exc: BaseException) -> bool:
             return True
         current = current.__cause__ or current.__context__
     return False
+
+
+def _extract_status_error_detail(body: object) -> str | None:
+    """Extract a human-readable error message from an ``openai.APIStatusError.body``."""
+    if not isinstance(body, Mapping):
+        return None
+    error = body.get("error")
+    if isinstance(error, Mapping):
+        for key in ("message", "detail"):
+            value = error.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    elif isinstance(error, str) and error.strip():
+        return error.strip()
+    for key in ("message", "detail"):
+        value = body.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def sanitize_llm_error(exc: BaseException) -> str:
+    """Format ``exc`` for safe persistence and API exposure.
+
+    For ``openai.APIStatusError``, extracts only the HTTP status code and the
+    human-readable provider message (stripping raw response envelopes and
+    account metadata such as ``user_id``). For all other exceptions, delegates
+    to ``sanitize_failure_message`` so embedded payloads or credentials are
+    still stripped.
+    """
+    if isinstance(exc, openai.APIStatusError):
+        detail = _extract_status_error_detail(exc.body)
+        if detail:
+            return sanitize_failure_message(f"Error code: {exc.status_code} - {detail}")
+        sanitized = sanitize_failure_message(str(exc))
+        return sanitized or f"Error code: {exc.status_code}"
+    return sanitize_failure_message(str(exc)) or type(exc).__name__
