@@ -42,6 +42,18 @@ class AssessmentAlreadyDecidedError(ApplicationError):
         super().__init__(f"assessment {assessment_id!r} has already been decided")
 
 
+class IdempotencyKeyConflictError(ApplicationError):
+    """An ``Idempotency-Key`` was reused with a different submission payload."""
+
+    def __init__(self, idempotency_key: str) -> None:
+        """Build the message from the conflicting idempotency key."""
+        self.idempotency_key = idempotency_key
+        super().__init__(
+            f"idempotency key {idempotency_key!r} was already used with a "
+            "different request payload"
+        )
+
+
 class UnknownClauseError(ApplicationError):
     """An edited assessment cited one or more clauses absent from the corpus.
 

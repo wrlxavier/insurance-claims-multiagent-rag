@@ -264,7 +264,21 @@ class InMemoryAssessmentJobRepository:
     def add(self, job: AssessmentJob) -> None:
         if job.assessment_id in self._store:
             raise KeyError(f"assessment job {job.assessment_id!r} already exists")
+        if job.idempotency_key is not None:
+            existing = self.get_by_idempotency_key(job.idempotency_key)
+            if existing is not None:
+                raise KeyError(
+                    f"idempotency key {job.idempotency_key!r} already exists"
+                )
         self._store[job.assessment_id] = job
+
+    def add_if_absent(self, job: AssessmentJob) -> tuple[AssessmentJob, bool]:
+        if job.idempotency_key is not None:
+            existing = self.get_by_idempotency_key(job.idempotency_key)
+            if existing is not None:
+                return existing, False
+        self.add(job)
+        return job, True
 
     def update(self, job: AssessmentJob) -> None:
         if job.assessment_id not in self._store:
@@ -273,6 +287,12 @@ class InMemoryAssessmentJobRepository:
 
     def get(self, assessment_id: str) -> AssessmentJob | None:
         return self._store.get(assessment_id)
+
+    def get_by_idempotency_key(self, idempotency_key: str) -> AssessmentJob | None:
+        for job in self._store.values():
+            if job.idempotency_key == idempotency_key:
+                return job
+        return None
 
 
 class FakeAssessmentQueue:

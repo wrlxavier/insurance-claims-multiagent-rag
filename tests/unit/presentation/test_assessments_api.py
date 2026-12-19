@@ -80,6 +80,87 @@ def test_submit_claim_stores_policy_ref_on_the_job(harness: Harness) -> None:
     assert job.policy_ref == SusepProcess(_CANONICAL_SUSEP).value
 
 
+def test_submit_claim_duplicate_claim_id_without_key_creates_new_run(
+    harness: Harness,
+) -> None:
+    first = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro.", "claim_id": "CLAIM-2026-0007"},
+    )
+    second = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro.", "claim_id": "CLAIM-2026-0007"},
+    )
+
+    assert first.status_code == 202
+    assert second.status_code == 202
+    id1 = first.json()["assessment_id"]
+    id2 = second.json()["assessment_id"]
+    assert id1 != id2
+    assert harness.queue.enqueued == [id1, id2]
+
+
+def test_submit_claim_idempotency_key_replays_original_job(
+    harness: Harness,
+) -> None:
+    first = harness.client.post(
+        "/v1/assessments",
+        json={
+            "raw_text": "Bati o carro.",
+            "policy_ref": _CANONICAL_SUSEP,
+            "claim_id": "CLAIM-2026-0007",
+        },
+        headers={"Idempotency-Key": "idem-001"},
+    )
+    replay = harness.client.post(
+        "/v1/assessments",
+        json={
+            "raw_text": "Bati o carro.",
+            "policy_ref": "15414610650202459",
+            "claim_id": "CLAIM-2026-0007",
+        },
+        headers={"idempotency-key": "idem-001"},
+    )
+
+    assert first.status_code == 202
+    assert replay.status_code == 202
+    assert replay.json() == first.json()
+    assert replay.headers["location"] == first.headers["location"]
+    assert harness.queue.enqueued == [first.json()["assessment_id"]]
+
+
+def test_submit_claim_idempotency_key_conflict_is_409(harness: Harness) -> None:
+    first = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro.", "claim_id": "CLAIM-1"},
+        headers={"Idempotency-Key": "idem-conflict"},
+    )
+    conflict = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Outro sinistro.", "claim_id": "CLAIM-1"},
+        headers={"Idempotency-Key": "idem-conflict"},
+    )
+
+    assert first.status_code == 202
+    assert conflict.status_code == 409
+    error = conflict.json()["error"]
+    assert error["code"] == "idempotency_key_conflict"
+    assert error["details"] == {"idempotency_key": "idem-conflict"}
+    assert harness.queue.enqueued == [first.json()["assessment_id"]]
+
+
+def test_submit_claim_blank_idempotency_key_is_422(harness: Harness) -> None:
+    response = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro."},
+        headers={"Idempotency-Key": "   "},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert harness.queue.enqueued == []
+
+
 def test_get_pending_assessment_reads_as_pending(harness: Harness) -> None:
     harness.job_store["a1"] = make_job(assessment_id="a1")
 

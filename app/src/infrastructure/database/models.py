@@ -39,6 +39,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -315,6 +316,12 @@ class AssessmentJobRow(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False)
     failure: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
+    # Optional caller-supplied `Idempotency-Key` and canonical SHA-256 request
+    # digest. Both are NULL when the submission carried no idempotency key;
+    # Postgres `UNIQUE` allows unlimited NULLs while enforcing uniqueness on
+    # non-NULL keys.
+    idempotency_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    request_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
@@ -328,6 +335,11 @@ class AssessmentJobRow(Base):
             _in_clause("status", (member.value for member in JobStatus)),
             name="status_valid",
         ),
+        CheckConstraint(
+            "(idempotency_key IS NULL) = (request_hash IS NULL)",
+            name="idempotency_key_paired_with_hash",
+        ),
+        UniqueConstraint("idempotency_key"),
         # `status` -- the worker scans for `pending`; `claim_id` -- what a human
         # searches by (every run of one claim). `created_at` is not indexed:
         # unlike `assessment`, jobs are not listed newest-first through the API.

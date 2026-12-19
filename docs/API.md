@@ -87,6 +87,34 @@ is missing. The checkpointer schema is probed at startup too.
 narrative as `[Apólice registrada: processo SUSEP …]` so intake extracts it and
 retrieval pre-filters on it.
 
+**Duplicate `claim_id` policy (intentional re-assessment history).** `claim_id`
+identifies the business claim narrative, whereas `assessment_id` identifies one
+assessment run of it. Submitting the same `claim_id` again intentionally mints a
+fresh `assessment_id` and queues a new run — this preserves re-assessment
+history (for example, re-submitting after a `failed` job or re-assessing with
+updated details), and every completed run for a claim can be retrieved newest
+first via `GET /v1/assessments?claim_id=<id>`. Active `pending` / `running` jobs
+for a `claim_id` are not blocked either, so a stale `pending` row (from the
+commit-before-enqueue window noted in [`ASYNC_PROCESSING.md`](ASYNC_PROCESSING.md))
+can never lock a claim out of resubmission.
+
+**Idempotency (`Idempotency-Key` header, optional).** To prevent accidental
+double-clicks or client retries from spawning duplicate LLM runs — including
+when `claim_id` is omitted and server-minted — send an `Idempotency-Key` header
+(non-empty after trimming, up to 255 characters):
+
+- **First request** with key `K`: persists the job with `K` and a SHA-256
+  fingerprint of the normalized submission (`raw_text`, canonical `policy_ref`,
+  and caller-supplied `claim_id`), commits, enqueues once, and returns `202`.
+- **Replay** with the same key `K` and the same normalized payload: returns
+  `202 Accepted` with the original `assessment_id` and `Location` header without
+  creating or enqueueing a second job (safe under concurrent retries).
+- **Conflict** — reusing key `K` with a different payload: returns `409 Conflict`
+  with `code: "idempotency_key_conflict"` and `details: {"idempotency_key": K}`.
+- **Invalid header** — blank/whitespace-only or > 255 characters: returns `422`
+  with `code: "invalid_request"`.
+- **Header omitted**: every `POST` starts a new assessment run.
+
 **Clarification is non-interactive on this endpoint.** The worker runs the
 `intake <-> clarification` loop autonomously with no `interrupt()` and no reply
 channel for claimant follow-ups (`POST /v1/assessments/{id}/decision` only
@@ -247,10 +275,11 @@ Uniform envelope; `code` is stable, branch on it:
 | --- | --- | --- |
 | `assessment_not_found` | 404 | `GET` / decision / audit on an unknown id |
 | `assessment_already_decided` | 409 | a decision on a settled assessment |
+| `idempotency_key_conflict` | 409 | an `Idempotency-Key` reused on `POST /v1/assessments` with a different payload (`details.idempotency_key`) |
 | `unknown_clause` | 422 | an `edit` cites a clause absent from the corpus (`details.clause_ids`) |
 | `citation_required` | 422 | an `edit` cites nothing |
 | `invalid_susep_process` / `invalid_value_object` / `verdict_not_permitted` | 422 | a malformed `policy_ref` or `edited` payload |
-| `invalid_request` | 422 | an `edit` without a payload, a non-`edit` carrying one, bad paging |
+| `invalid_request` | 422 | an `edit` without a payload, a non-`edit` carrying one, bad paging, or a blank / > 255-char `Idempotency-Key` |
 | `request_validation_error` | 422 | the body failed schema validation (`details.errors`) |
 | `orchestrator_contract_error` | 502 | `resume` did not finish (a bad `start` is a `failed` job, not an error here) |
 | `internal_error` | 500 | anything unexpected — logged, no traceback in the body |
