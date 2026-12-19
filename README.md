@@ -109,11 +109,12 @@ API session — is [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
 
 **Host prerequisites (including for the Compose path):** Docker Engine 24+ with
 Compose v2, `git`, GNU `make`, [`uv`](https://docs.astral.sh/uv/), and Python
-3.12 (`make fetch-corpus-artifacts` and `make build-index` run on the host via
+3.12 (`make fetch-demo-artifacts` and `make build-index` run on the host via
 `uv`). `tesseract-ocr` / `tesseract-ocr-por` are only needed if rebuilding from
 raw PDFs with `make parse`. Expect an **~9 GB Docker image** (PyTorch CUDA
 wheels, even on CPU-only hosts) plus **~1.2 GB** of model weights cached in the
-`hf_cache` volume.
+`hf_cache` volume, **~11.0 MB** for the corpus archive, and **~31.3 MB** download
+(**~74.6 MB** extracted) for the embedding cache.
 
 From a clean clone:
 
@@ -125,17 +126,18 @@ cp .env.example .env
 # Tracing ships off (TRACING_ENABLED=false); see docs/OBSERVABILITY.md to opt in.
 
 docker compose up -d postgres redis   # infra first
-make fetch-corpus-artifacts           # pre-processed corpus (~10 MB, m1-artifacts-v2) — skips parse and build-chunks
-make build-index                      # loads chunks into Postgres -> embeddings
+make fetch-demo-artifacts             # pre-processed corpus (~11.0 MB, m1-artifacts-v2) + embedding cache (~31.3 MB compressed, m3-embedding-cache-v1)
+make build-index                      # populates Postgres from the caches in ~2.5 s (no OCR, no ~41-min CPU pass)
 docker compose up -d --build          # builds ~9 GB image, migrates (once), starts api + worker
 ```
 
-`make build-index`'s embedding step is a one-time ~41-minute local CPU pass
-($0 in API cost; faster on GPU, with automatic OOM backoff — see
-[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)).
-`make fetch-demo-artifacts` in place of `fetch-corpus-artifacts` downloads a
-pre-computed cache (`m3-embedding-cache-v1`) so it replays in seconds instead —
-once the maintainer publishes that release (until then, it returns HTTP 404).
+`make fetch-demo-artifacts` downloads both published releases (`m1-artifacts-v2`
+and `m3-embedding-cache-v1`: ~31.3 MB compressed / ~74.6 MB extracted, 4,385
+unique vectors) so `make build-index` skips parsing and replays all 4,540
+chunks from disk in ~2.5 s instead of running the ~41-minute cold CPU pass. To
+regenerate embeddings locally ($0 API cost) or rebuild from raw PDFs, see
+**"Rebuilding from scratch (optional)"** in
+[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
 
 ```bash
 curl -s -X POST localhost:8000/v1/assessments \
