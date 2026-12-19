@@ -66,16 +66,21 @@ loads the sentence-transformers embedder and the cross-encoder reranker once.
 
 ## Bounded parallelism
 
-`ASSESSMENT_WORKER_CONCURRENCY` (default **2**) is the number of RQ workers. Each
-worker runs one assessment at a time, so it is also the count of concurrent graph
-runs hitting the LLM provider — the DoD's configurable parallelism bound, the
-direct analog of `LLM_CLASSIFICATION_MAX_WORKERS`. Raise it to use more of the
-provider's throughput; lower it if the provider rate-limits.
+`ASSESSMENT_WORKER_CONCURRENCY` (code default **2** in `QueueSettings`;
+`.env.example` and `compose.yaml` explicitly default to **1**) is the number of
+RQ workers. Each worker runs one assessment at a time, so it is also the count
+of concurrent graph runs hitting the LLM provider — the DoD's configurable
+parallelism bound, the direct analog of `LLM_CLASSIFICATION_MAX_WORKERS`. Raise
+it to `2+` explicitly to use more of the provider's throughput; lower it if the
+provider rate-limits.
 
-**On the 4 GB-VRAM dev box, set it to 1.** One eval process holding the embedder
-+ cross-encoder uses ~3.1 GB of VRAM; two workers on the GPU give `CUDA out of
-memory`. `SimpleWorker` (no fork per job) keeps each worker's models loaded for
-the life of the process, so a single worker is not reloading them per job.
+**Keep it at 1 on 16 GB RAM hosts and 4 GB-VRAM GPUs.** Because `api` and each
+worker load the embedder + cross-encoder (~3.1 GB per process), `api` + 2
+workers consume ~9.3 GB+ in Python processes alone before Postgres, Redis,
+Docker, or optional Langfuse services (risking heavy swapping or OOM kills on a
+16 GB laptop); on a 4 GB-VRAM GPU, two workers give `CUDA out of memory`.
+`SimpleWorker` (no fork per job) keeps each worker's models loaded for the life
+of the process, so a single worker is not reloading them per job.
 
 ## Retry, back-off, dead-letter
 

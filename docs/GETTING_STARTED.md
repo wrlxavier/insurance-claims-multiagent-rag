@@ -32,6 +32,9 @@ poll for the result, submit a decision, and read the audit trail.
 - **git** and **GNU `make`**.
 - An **LLM API key** for an OpenAI-compatible endpoint (see §3). Nothing runs
   without one.
+- **RAM:** `api` and each worker load the embedder and cross-encoder (~3.1 GB
+  per process). The default `ASSESSMENT_WORKER_CONCURRENCY=1` keeps the Compose
+  stack usable on a 16 GB RAM host; see §3 before raising it.
 
 **Linux** — Docker Engine from your distro or Docker's apt/yum repo; `make` from
 the distro package (`build-essential` / `make`).
@@ -130,6 +133,14 @@ working defaults. Inside the Compose network the app reaches Postgres, Redis and
 Langfuse by service name, so `compose.yaml` overrides `DATABASE_HOST`,
 `REDIS_URL` and `LANGFUSE_HOST` for the containers automatically —
 [`DEPLOYMENT.md`](DEPLOYMENT.md) explains the split.
+
+> **Memory footprint (`ASSESSMENT_WORKER_CONCURRENCY=1`).** `api` and each
+> worker process load the embedder and cross-encoder (~3.1 GB per process, plus
+> the prompt-injection classifier if enabled). Both `.env.example` and
+> `compose.yaml` default to `1` worker so `api` + `worker` stay usable on a
+> 16 GB RAM host (and a 4 GB VRAM GPU). At concurrency `2`, `api` + 2 workers
+> consume ~9.3 GB+ in Python processes alone before Postgres, Redis, Docker, or
+> optional Langfuse — only raise it explicitly if you have headroom.
 
 > **Do not set `DATABASE_URL`.** It is blank by default on purpose. If it is
 > set, `DatabaseSettings` prefers it and the Compose `DATABASE_HOST: postgres`
