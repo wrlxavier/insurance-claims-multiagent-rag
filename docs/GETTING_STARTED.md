@@ -106,11 +106,14 @@ a route validated for a different model returns HTTP 404:
 | `LLM_FAST_PROVIDER_ORDER` | `["streamlake/fp8"]` |
 | `LLM_REASONING_PROVIDER_ORDER` | `["novita/fp8"]` |
 
-If you also want the fast/reasoning cost figures in the per-node cost table
-and Langfuse traces to be accurate, set
-`LLM_{FAST,REASONING}_{INPUT,OUTPUT}_COST_PER_1M_TOKENS_USD` to your chosen
-model's own per-1M-token list price — these default to `0.0` (no cost
-reported) rather than guessing at a price validated for a different model.
+If you also want cost figures in evaluation reports (`make eval-performance`,
+`make escalate-vision-boundaries`) and Langfuse traces to be accurate, set
+`LLM_{FAST,REASONING,VISION}_{INPUT,OUTPUT}_COST_PER_1M_TOKENS_USD` to your
+chosen model's own per-1M-token list price. **Blank values default to `0.0` and
+compute as `$0.00` even when real tokens are consumed** — the app does not
+query OpenRouter or OpenAI billing APIs automatically, rather than guessing at a
+price validated for a different model or route. `make eval-performance` emits an
+explicit warning whenever tokens are consumed while pricing is `0.0`.
 
 A concise **direct OpenAI** setup (leave `LLM_BASE_URL` blank, and do **not** set
 `LLM_*_PROVIDER_ORDER` / `LLM_*_ALLOW_FALLBACKS` — those emit OpenRouter's

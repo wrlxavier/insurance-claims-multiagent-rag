@@ -63,7 +63,12 @@ trail*, below.
   unambiguous), attributes each to its node via `metadata["langgraph_node"]`,
   and reads the **full** `usage_metadata` — including
   `output_token_details["reasoning"]`. `token_cost.price_call` prices the counts
-  from `LLM_{FAST,REASONING}_{INPUT,OUTPUT}_COST_PER_1M_TOKENS_USD`.
+  from `LLM_{FAST,REASONING}_{INPUT,OUTPUT}_COST_PER_1M_TOKENS_USD` (all blank
+  in `.env.example` and defaulting to `0.0` in `settings.py`; the app does not
+  query OpenRouter or OpenAI billing APIs automatically). If tokens are consumed
+  while any used price key is `0.0`, those tokens compute as `$0.00` and
+  `scripts/eval_performance.py` emits an explicit warning on `stderr`, in the
+  Markdown report, and in the JSON output (`warnings`).
 - **Non-determinism.** Intake's product-line classification varies between runs,
   grounding-retry counts vary, and provider latency is noisy. Every number here
   is one sample unless `--repeats N` was passed; the run metadata records which.
@@ -104,10 +109,12 @@ here unedited. Deviations are reported in **Findings**, not absorbed.
   GPU; every LLM call went to OpenRouter.
 - **Models / routes**: reasoning `deepseek/deepseek-v4-pro-0813` on `alibaba`
   ($0.5808 / $1.7424 per 1M in/out); fast `deepseek/deepseek-v4-flash-0731` on
-  `baidu/fp8` ($0.14 / $0.28). The repo's default fast price already matches
-  `baidu/fp8`; the reasoning price was set to `alibaba`'s current list price,
-  because the settings default (`streamlake`, $1.1154 / $3.3462) is stale and
-  `streamlake` was 404-ing for this model on the run day. No provider fallbacks.
+  `baidu/fp8` ($0.14 / $0.28). At the time of that run, `settings.py` still
+  shipped defaults matching `baidu/fp8` and the stale `streamlake` route
+  ($1.1154 / $3.3462), which was 404-ing for this model on the run day; all
+  `LLM_*_COST_PER_1M_TOKENS_USD` keys now default to `0.0` so unset prices never
+  silently misprice another model (and `eval_performance` warns if tokens are
+  consumed at `0.0`). No provider fallbacks.
 - **Scored: 46 of 51** — 5 claims errored (see finding 6). One repeat. Wall
   clock ≈ 1 h 40 m (75.7 min of it inside the graph, the rest model load,
   per-claim session setup and the errored claims).
