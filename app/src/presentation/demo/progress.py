@@ -23,9 +23,10 @@ logger = logging.getLogger(__name__)
 
 # The graph's nodes in pipeline order (``infrastructure.graph.build``). The SPA
 # collapses the three assessment nodes into one step and hides the two
-# clarification nodes until they are actually seen -- all three of
-# ``clarification`` / ``clarification_exhausted`` / ``injection_scan`` are
-# conditional.
+# clarification nodes until they are actually seen -- ``clarification`` and
+# ``clarification_exhausted`` only run when intake flags missing information,
+# while ``compatibility`` / ``consistency`` / ``injection_scan`` run together
+# on the sufficient-context branch (each emitting an ``AuditEvent``).
 PIPELINE: tuple[str, ...] = (
     "intake",
     "clarification",

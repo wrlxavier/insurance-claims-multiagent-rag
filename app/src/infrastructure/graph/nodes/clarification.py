@@ -20,6 +20,7 @@ from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_metadata import model_version, token_usage
 from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.clarification import (
     CLARIFICATION_FALLBACK_TEMPLATES,
@@ -31,7 +32,6 @@ from infrastructure.graph.state import (
     AuditEvent,
     ClaimState,
     ClarificationQuestion,
-    TokenUsage,
 )
 
 
@@ -81,7 +81,8 @@ def clarification(
         node="clarification",
         action="generate_questions",
         model=None if llm_failed else context.llm_settings.llm_model_fast,
-        token_usage=_token_usage(raw_message),
+        model_version=None if llm_failed else model_version(raw_message),
+        token_usage=token_usage(raw_message),
         node_input=_describe_input(missing_information, llm_failed, templated),
     )
     return {
@@ -100,22 +101,3 @@ def _describe_input(
     elif templated:
         parts.append(f"templated={sorted(templated)}")
     return " ".join(parts)
-
-
-def _token_usage(raw_message: object) -> TokenUsage | None:
-    """Build ``TokenUsage`` from a raw AI message's ``usage_metadata``, if present."""
-    usage = getattr(raw_message, "usage_metadata", None)
-    if not isinstance(usage, dict):
-        return None
-    input_tokens = _as_int(usage.get("input_tokens"))
-    output_tokens = _as_int(usage.get("output_tokens"))
-    total_tokens = _as_int(usage.get("total_tokens")) or input_tokens + output_tokens
-    return TokenUsage(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
-
-
-def _as_int(value: object) -> int:
-    return value if isinstance(value, int) else 0

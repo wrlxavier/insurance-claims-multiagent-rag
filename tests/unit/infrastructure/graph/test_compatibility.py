@@ -53,8 +53,13 @@ def _status_error(status: int) -> openai.APIStatusError:
 
 
 class _FakeRaw:
-    def __init__(self, usage_metadata: dict[str, int] | None) -> None:
+    def __init__(
+        self,
+        usage_metadata: dict[str, int] | None,
+        response_metadata: dict[str, object] | None = None,
+    ) -> None:
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
 
 
 class FakeChatModel:
@@ -70,11 +75,13 @@ class FakeChatModel:
         responses: CompatibilityOutput | list[CompatibilityOutput],
         *,
         usage_metadata: dict[str, int] | None = None,
+        response_metadata: dict[str, object] | None = None,
         fail_times: int = 0,
         fail_error: Exception | None = None,
     ) -> None:
         self._responses = responses if isinstance(responses, list) else [responses]
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.fail_times = fail_times
         self.fail_error = fail_error
         self.calls = 0
@@ -91,7 +98,7 @@ class FakeChatModel:
             index = min(self.calls - self.fail_times - 1, len(self._responses) - 1)
             return {
                 "parsed": self._responses[index],
-                "raw": _FakeRaw(self.usage_metadata),
+                "raw": _FakeRaw(self.usage_metadata, self.response_metadata),
             }
 
         return RunnableLambda(_invoke)
@@ -376,6 +383,7 @@ def test_records_one_audit_event_with_the_reasoning_model_and_confidence() -> No
             "output_tokens": 90,
             "total_tokens": 1290,
         },
+        response_metadata={"model_name": "fake-reasoning-model-2026-01"},
     )
 
     out = _run(model, citations=_TWO_CLAUSES)
@@ -386,6 +394,7 @@ def test_records_one_audit_event_with_the_reasoning_model_and_confidence() -> No
     assert event.node == "compatibility"
     assert event.action == "assess"
     assert event.model == "fake-reasoning-model"
+    assert event.model_version == "fake-reasoning-model-2026-01"
     assert event.token_usage is not None
     assert event.token_usage.total_tokens == 1290
     assert event.confidence == pytest.approx(0.82)

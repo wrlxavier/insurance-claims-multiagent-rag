@@ -6,6 +6,7 @@ case". The faithful test drives a real ``StateGraph`` with two branches
 writing the same channel in one superstep.
 """
 
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, TypedDict
 
 import pytest
@@ -22,8 +23,12 @@ from infrastructure.graph.state import (
 )
 
 
-def _event(node: str) -> AuditEvent:
-    return AuditEvent(node=node, action="run")
+def _event(
+    node: str, *, action: str = "run", timestamp: datetime | None = None
+) -> AuditEvent:
+    if timestamp is None:
+        return AuditEvent(node=node, action=action)
+    return AuditEvent(node=node, action=action, timestamp=timestamp)
 
 
 # --- the reducer as a pure function ----------------------------------------
@@ -57,6 +62,48 @@ def test_append_audit_events_does_not_mutate_its_inputs() -> None:
 
     assert len(left) == 1
     assert len(right) == 1
+
+
+@pytest.mark.unit
+def test_append_audit_events_sorts_parallel_events_chronologically() -> None:
+    t0 = datetime(2026, 12, 18, 4, 13, 10, tzinfo=UTC)
+    compat = _event(
+        "compatibility", action="assess", timestamp=t0 + timedelta(seconds=9)
+    )
+    consist_det = _event(
+        "consistency",
+        action="deterministic_checks",
+        timestamp=t0 + timedelta(seconds=4),
+    )
+    consist_sem = _event(
+        "consistency",
+        action="semantic_judgement",
+        timestamp=t0 + timedelta(seconds=4, microseconds=32),
+    )
+    scan = _event("injection_scan", action="skipped_disabled", timestamp=t0)
+
+    # Simulate LangGraph folding branches in route order: compatibility, then
+    # consistency, then injection_scan.
+    merged = append_audit_events([compat], [consist_det, consist_sem])
+    merged = append_audit_events(merged, [scan])
+
+    assert [(e.node, e.action) for e in merged] == [
+        ("injection_scan", "skipped_disabled"),
+        ("consistency", "deterministic_checks"),
+        ("consistency", "semantic_judgement"),
+        ("compatibility", "assess"),
+    ]
+
+
+@pytest.mark.unit
+def test_append_audit_events_preserves_order_on_equal_timestamps() -> None:
+    same_ts = datetime(2026, 12, 18, 4, 13, 10, tzinfo=UTC)
+    left = [_event("intake", action="extract_entities", timestamp=same_ts)]
+    right = [_event("clarification", action="generate_questions", timestamp=same_ts)]
+
+    merged = append_audit_events(left, right)
+
+    assert [e.node for e in merged] == ["intake", "clarification"]
 
 
 # --- the parallel fan-in through a real StateGraph -----------------------
@@ -109,6 +156,50 @@ def test_parallel_branches_write_their_disjoint_fields_without_clobbering() -> N
     assert out["compatibility"] is not None
     assert out["consistency"] is not None
     assert out["claim_id"] == "c1"
+
+
+@pytest.mark.unit
+def test_parallel_branches_sort_chronologically_through_state_graph() -> None:
+    t0 = datetime(2026, 12, 18, 4, 13, 10, tzinfo=UTC)
+
+    def slow_compatibility(state: ClaimState) -> dict[str, object]:
+        return {
+            "compatibility": CompatibilityAssessment(
+                verdict=Verdict.COMPATIBLE,
+                reasoning="ok",
+                citations=[],
+                confidence=0.6,
+            ),
+            "audit_trail": [
+                _event(
+                    "compatibility",
+                    action="assess",
+                    timestamp=t0 + timedelta(seconds=5),
+                )
+            ],
+        }
+
+    def fast_consistency(state: ClaimState) -> dict[str, object]:
+        return {
+            "consistency": ConsistencyReport(signals=[]),
+            "audit_trail": [
+                _event("consistency", action="deterministic_checks", timestamp=t0)
+            ],
+        }
+
+    graph = StateGraph(ClaimState)
+    graph.add_node("compatibility", slow_compatibility)
+    graph.add_node("consistency", fast_consistency)
+    graph.add_edge(START, "compatibility")
+    graph.add_edge(START, "consistency")
+    graph.add_edge("compatibility", END)
+    graph.add_edge("consistency", END)
+
+    out = graph.compile().invoke(
+        {"claim_id": "c1", "raw_claim_text": "bati o carro no portao"}
+    )
+
+    assert [e.node for e in out["audit_trail"]] == ["consistency", "compatibility"]
 
 
 @pytest.mark.unit

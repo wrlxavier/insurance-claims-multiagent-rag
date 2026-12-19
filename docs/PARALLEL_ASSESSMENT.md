@@ -46,9 +46,10 @@ The two nodes write **disjoint** channels — `compatibility`
 (`CompatibilityAssessment`) and `consistency` (`ConsistencyReport`) — so the
 default `LastValue` channel receives exactly one write each.
 
-The one channel both write in the superstep is `audit_trail`. It carries the
-`append_audit_events` reducer (`state.py`), which concatenates
-accumulated-first, so both branches' events survive in a deterministic order.
+The one channel all parallel branches write in the superstep is `audit_trail`.
+It carries the `append_audit_events` reducer (`state.py`), which merges events
+stably sorted by `timestamp`, so parallel branches land in chronological
+completion order (with deterministic merge order preserved on equal timestamps).
 Without a reducer LangGraph raises `InvalidUpdateError` on the concurrent write —
 `tests/unit/infrastructure/graph/test_state_merges.py` proves both the merge and
 that bare channel's failure.
