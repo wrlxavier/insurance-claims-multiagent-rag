@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from application.assessment_read_model import AssessmentReadModel
 from application.assessment_record import AssessmentStatus
@@ -72,6 +72,18 @@ def submit_claim(
     body: SubmitClaimRequest,
     response: Response,
     use_case: _SubmitClaim,
+    idempotency_key: Annotated[
+        str | None,
+        Header(
+            alias="Idempotency-Key",
+            description=(
+                "Optional caller-supplied deduplication key. Replaying the same "
+                "key with the same payload returns the existing assessment without "
+                "enqueueing a duplicate run; reusing it with a different payload "
+                "returns 409 Conflict."
+            ),
+        ),
+    ] = None,
 ) -> SubmitClaimResponse:
     """Accept a claim, queue it for assessment, return 202 + the id.
 
@@ -81,6 +93,7 @@ def submit_claim(
         raw_text=body.raw_text,
         policy_ref=to_policy_ref(body.policy_ref),
         claim_id=body.claim_id,
+        idempotency_key=idempotency_key,
     )
     response.headers["Location"] = f"/v1/assessments/{job.assessment_id}"
     return SubmitClaimResponse(assessment_id=job.assessment_id, status="pending")

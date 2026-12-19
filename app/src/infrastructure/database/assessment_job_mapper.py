@@ -49,20 +49,27 @@ def _failure_from_json(data: Mapping[str, object]) -> JobFailure:
     )
 
 
+def job_to_values(job: AssessmentJob) -> dict[str, object]:
+    """Build the column-name dict for ``assessment_job`` inserts and row mapping."""
+    return {
+        "assessment_id": job.assessment_id,
+        "claim_id": job.claim_id,
+        "raw_text": job.raw_text,
+        "policy_ref": job.policy_ref,
+        "submitted_at": job.submitted_at,
+        "status": job.status.value,
+        "attempts": job.attempts,
+        "failure": _failure_to_json(job.failure) if job.failure is not None else None,
+        "idempotency_key": job.idempotency_key,
+        "request_hash": job.request_hash,
+        "created_at": job.created_at,
+        "updated_at": job.updated_at,
+    }
+
+
 def job_to_row(job: AssessmentJob) -> AssessmentJobRow:
     """Build the ``assessment_job`` row for a job aggregate."""
-    return AssessmentJobRow(
-        assessment_id=job.assessment_id,
-        claim_id=job.claim_id,
-        raw_text=job.raw_text,
-        policy_ref=job.policy_ref,
-        submitted_at=job.submitted_at,
-        status=job.status.value,
-        attempts=job.attempts,
-        failure=_failure_to_json(job.failure) if job.failure is not None else None,
-        created_at=job.created_at,
-        updated_at=job.updated_at,
-    )
+    return AssessmentJobRow(**job_to_values(job))
 
 
 def row_to_job(row: AssessmentJobRow) -> AssessmentJob:
@@ -78,4 +85,6 @@ def row_to_job(row: AssessmentJobRow) -> AssessmentJob:
         created_at=_as_aware(row.created_at),
         updated_at=_as_aware(row.updated_at),
         failure=_failure_from_json(row.failure) if row.failure is not None else None,
+        idempotency_key=row.idempotency_key,
+        request_hash=row.request_hash,
     )

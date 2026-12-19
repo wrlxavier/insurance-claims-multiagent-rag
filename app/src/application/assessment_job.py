@@ -84,6 +84,8 @@ class AssessmentJob:
     created_at: datetime
     updated_at: datetime
     failure: JobFailure | None = None
+    idempotency_key: str | None = None
+    request_hash: str | None = None
 
     def __post_init__(self) -> None:
         """Enforce the non-empty fields, the types, and the status/failure pairing."""
@@ -109,6 +111,15 @@ class AssessmentJob:
             raise ValueError(
                 f"a {self.status.value!r} job must not carry a failure cause"
             )
+        if (self.idempotency_key is None) != (self.request_hash is None):
+            raise ValueError(
+                "AssessmentJob.idempotency_key and request_hash must either "
+                "both be set or both be None"
+            )
+        if self.idempotency_key is not None and not self.idempotency_key.strip():
+            raise ValueError("AssessmentJob.idempotency_key must not be empty")
+        if self.request_hash is not None and not self.request_hash.strip():
+            raise ValueError("AssessmentJob.request_hash must not be empty")
 
     @property
     def is_terminal(self) -> bool:

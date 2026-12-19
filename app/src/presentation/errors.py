@@ -26,6 +26,7 @@ from application.errors import (
     ApplicationError,
     AssessmentAlreadyDecidedError,
     AssessmentNotFoundError,
+    IdempotencyKeyConflictError,
     OrchestratorContractError,
     UnknownClauseError,
 )
@@ -51,6 +52,7 @@ _Handler = Callable[[Request, Exception], Awaitable[JSONResponse]]
 _MAPPING: tuple[tuple[type[Exception], int, str], ...] = (
     (AssessmentNotFoundError, 404, "assessment_not_found"),
     (AssessmentAlreadyDecidedError, 409, "assessment_already_decided"),
+    (IdempotencyKeyConflictError, 409, "idempotency_key_conflict"),
     (UnknownClauseError, 422, "unknown_clause"),
     (OrchestratorContractError, 502, "orchestrator_contract_error"),
     (ApplicationError, 500, "application_error"),
@@ -83,6 +85,8 @@ def _details_for(exc: Exception) -> dict[str, object] | None:
         AssessmentNotFoundError | AssessmentAlreadyDecidedError | CitationRequiredError,
     ):
         return {"assessment_id": exc.assessment_id}
+    if isinstance(exc, IdempotencyKeyConflictError):
+        return {"idempotency_key": exc.idempotency_key}
     if isinstance(exc, UnknownClauseError):
         return {"clause_ids": list(exc.clause_ids)}
     return None
