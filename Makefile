@@ -114,7 +114,7 @@ demo:
 	docker compose up -d --build
 	@echo ""
 	@echo "  Local demo UI:  http://localhost:8000/"
-	@echo "  (needs an index -- run 'make fetch-corpus-artifacts && make build-index' if you have not)"
+	@echo "  (needs an index -- run 'make fetch-demo-artifacts && make build-index' if you have not)"
 
 migrate:
 	PYTHONPATH=app/src uv run alembic upgrade head

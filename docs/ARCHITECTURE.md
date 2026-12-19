@@ -1522,7 +1522,9 @@ targets (`fetch-embedding-cache`, `package-embedding-cache`,
 `fetch-demo-artifacts`) exist and work, but actually paying the ~41-minute
 embedding pass once and running `gh release create` is left as a deliberate
 manual step; until it exists, `make build-index` still works, it just falls
-through to a real cold embed. (b) `PROXY_HEADERS_ENABLED`/
+through to a real cold embed. *(Update: `m3-embedding-cache-v1` has since
+been published — ~31.3 MB compressed / ~74.6 MB extracted, 4,385 unique
+vectors, ~2.5 s replay for 4,540 chunks — alongside `m1-artifacts-v2`.)* (b) `PROXY_HEADERS_ENABLED`/
 `FORWARDED_ALLOW_IPS` (`ObservabilitySettings`, already defined since
 [M5-06]) stay unwired — they'd matter behind a reverse proxy, and this
 Compose stack publishes `api` directly with none in front; earlier notes in
