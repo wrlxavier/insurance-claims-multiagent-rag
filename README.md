@@ -128,13 +128,24 @@ maintainer has published that release ([`docs/GETTING_STARTED.md`](docs/GETTING_
 ```bash
 curl -s -X POST localhost:8000/v1/assessments \
   -H 'Content-Type: application/json' \
-  -d '{"raw_text": "Bati o carro na traseira de outro veículo ao tentar estacionar."}'
+  -d '{
+        "raw_text": "Em 10/12/2026, durante a vigência da minha apólice, ao dar ré na garagem de casa bati a traseira do meu carro de passeio (uso particular) contra o portão. Houve apenas danos materiais no para-choque e na tampa traseira, com orçamento estimado de conserto em R$ 4.500,00. O limite de cobertura de casco da apólice cobre o valor do reparo e quero acionar o seguro ciente da franquia aplicável.",
+        "policy_ref": "15414.610650/2024-59"
+      }'
 # -> 202 {"assessment_id": "<id>", "status": "pending"}
 
 curl -s localhost:8000/v1/assessments/<id>
 # status moves pending -> running -> awaiting_review, with the recommendation
 # and its citations once ready
 ```
+
+The sample narrative includes event date, location, vehicle usage, damage
+details, and an estimated repair amount on purpose: `POST /v1/assessments` is
+non-interactive, so omitting facts required by `intake` causes the
+clarification loop to run autonomously to its cap (`2`) without pausing for
+replies and return `insufficient_information` without running retrieval
+([`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md),
+[`docs/API.md`](docs/API.md)).
 
 Or open **`http://localhost:8000/`** for the local demo UI — submit a claim,
 watch the pipeline, read the citations, and work the human checkpoint

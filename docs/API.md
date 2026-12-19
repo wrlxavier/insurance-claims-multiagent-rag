@@ -87,6 +87,26 @@ is missing. The checkpointer schema is probed at startup too.
 narrative as `[Apólice registrada: processo SUSEP …]` so intake extracts it and
 retrieval pre-filters on it.
 
+**Clarification is non-interactive on this endpoint.** The worker runs the
+`intake <-> clarification` loop autonomously with no `interrupt()` and no reply
+channel for claimant follow-ups (`POST /v1/assessments/{id}/decision` only
+resolves the final `human_review` checkpoint). If `intake` leaves
+`missing_information` non-empty (for example, when `raw_text` omits the event
+date or damage severity/amount), the graph loops up to
+`MAX_CLARIFICATION_ROUNDS = 2` (`intake ×3`, `clarification ×2`), appending
+previously generated questions to the prompt on each pass, then routes through
+`clarification_exhausted` → `recommendation` → `human_review` without running
+retrieval. The generated questions stay internal to `ClaimState`
+(`clarification_questions`) and are not exposed by `GET /v1/assessments/{id}`
+or `GET /v1/assessments/{id}/audit`. Incomplete narratives therefore still incur
+fast-model token usage across every round while ending at
+`verdict: "insufficient_information"`, `citations: []`, `is_grounded: false`,
+`context_sufficient: null`, and `clarification_exhausted: true`. Include event
+date, location, vehicle usage, damage description, and severity or estimated
+amount in `raw_text` when exercising the full RAG path (see
+[`CLARIFICATION_LOOP.md`](CLARIFICATION_LOOP.md) and
+[`GETTING_STARTED.md`](GETTING_STARTED.md)).
+
 ### `GET /v1/assessments/{id}`
 
 The lifecycle view. While the run is queued or failed there is no
@@ -99,7 +119,13 @@ recommendation yet — the verdict/prose/citation fields are `null` / `[]` and
   "created_at": "2026-09-04T12:00:00Z", "decision": null }
 ```
 
-Once `status` reaches `awaiting_review` (or `decided`) it is the full aggregate:
+Once `status` reaches `awaiting_review` (or `decided`) it is the full aggregate
+(illustrative values — exact `verdict`, `confidence`, `reasoning`, `citations`,
+and `relevance_score` vary per LLM run; when the non-interactive clarification
+loop exhausts before retrieval, `verdict` is `"insufficient_information"`,
+`confidence` is `0.0`, `is_grounded` is `false`, `citations` is `[]`,
+`context_sufficient` is `null`, `clarification_exhausted` is `true`, and
+`missing_information` lists the unresolved tags):
 
 ```json
 { "assessment_id": "...", "claim_id": "...", "status": "awaiting_review",

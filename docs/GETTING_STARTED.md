@@ -280,18 +280,36 @@ Full endpoint reference, the error envelope and the `code` table are in
 curl -s -i -X POST localhost:8000/v1/assessments \
   -H 'Content-Type: application/json' \
   -d '{
-        "raw_text": "Ao dar ré na garagem bati a traseira do meu carro no portão. Quero acionar o seguro para o conserto.",
+        "raw_text": "Em 10/12/2026, durante a vigência da minha apólice, ao dar ré na garagem de casa bati a traseira do meu carro de passeio (uso particular) contra o portão. Houve apenas danos materiais no para-choque e na tampa traseira, com orçamento estimado de conserto em R$ 4.500,00. O limite de cobertura de casco da apólice cobre o valor do reparo e quero acionar o seguro ciente da franquia aplicável.",
         "policy_ref": "15414.610650/2024-59",
         "claim_id": "CLAIM-2026-0007"
       }'
 ```
 
-- `raw_text` — **required**, the claimant's narrative.
+- `raw_text` — **required**, the claimant's narrative. Include the event date,
+  where it happened, vehicle usage, damage details, and severity or estimated
+  repair amount so `intake` clears without missing-information tags.
 - `policy_ref` — optional SUSEP process number (canonical `NNNNN.NNNNNN/NNNN-NN`
   or 17 digits). It is stored on the job and prepended to the narrative as
   `[Apólice registrada: processo SUSEP …]` so intake extracts it and retrieval
   pre-filters on the right product.
 - `claim_id` — optional external id; one is minted otherwise.
+
+> **Clarification is non-interactive on `POST /v1/assessments`.** There is no
+> `interrupt()` pause or reply endpoint for claimant follow-ups — the only pause
+> is the final `human_review` checkpoint. If `intake` flags missing facts (see
+> `MISSING_INFO_GUIDE` in `app/src/infrastructure/graph/prompts/intake.py`, e.g.
+> `data_evento_vigencia` or `valor_franquia_limite`), the worker runs
+> `intake <-> clarification` autonomously up to `MAX_CLARIFICATION_ROUNDS = 2`
+> (`intake ×3`, `clarification ×2`), appending previously generated questions to
+> the system prompt on each round, then routes through
+> `clarification_exhausted` → `recommendation` without running retrieval. The
+> generated questions stay internal to `ClaimState` (they are not returned by
+> `GET /v1/assessments/{id}` or `/audit`), and the loop still spends fast-model
+> tokens comparable to a full RAG run (in the issue #159 reproduction: 12,921
+> tokens / 52.79 s with no retrieval vs. 12,972 tokens / 30.18 s on the complete
+> payload above). See [`CLARIFICATION_LOOP.md`](CLARIFICATION_LOOP.md) and
+> [`API.md`](API.md).
 
 Response — **202 Accepted**, `Location: /v1/assessments/<id>`:
 
@@ -314,24 +332,50 @@ not ready:
   "is_grounded": false, "created_at": "2026-09-07T12:00:00Z", "decision": null }
 ```
 
-Once `status` is `awaiting_review` it is the full aggregate:
+Once `status` is `awaiting_review` it is the full aggregate. The example below
+shows the response shape when the complete narrative reaches retrieval (exact
+`verdict`, `reasoning`, `confidence`, `citations`, and `relevance_score` vary
+across non-deterministic LLM runs and model routes; `compatible` means the
+event does not contradict the product's filed conditions, not that a claim
+would be paid — see [`SCOPE.md`](SCOPE.md)):
 
 ```json
 { "assessment_id": "a1b2c3d4-...", "claim_id": "CLAIM-2026-0007",
   "status": "awaiting_review", "error": null,
   "verdict": "compatible",
   "reasoning": "O evento descrito — colisão da traseira do veículo do segurado ...",
-  "recommended_action": "Encaminhar para análise de cobertura de danos ao veículo.",
+  "recommended_action": "Encaminhar para revisão humana: nenhuma cláusula de exclusão recuperada contradiz o evento; confirmar com as cláusulas citadas.",
   "confidence": 0.72, "is_grounded": true,
   "citations": [
-    { "clause_id": "casco-...-3.1", "document_id": "15414610650202459",
+    { "clause_id": "1:condicoes-contratuais-gerais-para-as-coberturas-de-automovel-rcfv-disposicoes-preliminares/9/9.1.2",
+      "document_id": "1",
       "susep_process": "15414.610650/2024-59", "clause_type": "coverage",
-      "excerpt": "Garante ao Segurado ... colisão, abalroamento ...",
+      "excerpt": "A presente cobertura tem por objetivo indenizar o proprietário pelos prejuízos que venha sofrer em consequência de danos materiais ao veículo segurado, provenientes de: a) colisão, abalroamento ou capotagem acidentais; ...",
       "relevance_score": 0.83 }
   ],
   "consistency_flags": [],
   "context_sufficient": true, "clarification_exhausted": false,
   "missing_information": [],
+  "created_at": "2026-09-07T12:00:00Z", "decision": null }
+```
+
+If an incomplete narrative is submitted instead (such as omitting the event date
+or damage severity/amount), the run skips retrieval after exhausting the
+non-interactive clarification loop and returns an ungrounded
+`insufficient_information` aggregate (again, illustrative `missing_information`
+tags depending on what `intake` flags):
+
+```json
+{ "assessment_id": "a1b2c3d4-...", "claim_id": "CLAIM-2026-0007",
+  "status": "awaiting_review", "error": null,
+  "verdict": "insufficient_information",
+  "reasoning": "O segurado não forneceu informações suficientes para avaliar o evento. Cláusulas consideradas: —. Informações pendentes: data_evento_vigencia, valor_franquia_limite.",
+  "recommended_action": "Solicitar ao segurado as informações pendentes antes de retomar a análise: data_evento_vigencia, valor_franquia_limite.",
+  "confidence": 0.0, "is_grounded": false,
+  "citations": [],
+  "consistency_flags": [],
+  "context_sufficient": null, "clarification_exhausted": true,
+  "missing_information": ["data_evento_vigencia", "valor_franquia_limite"],
   "created_at": "2026-09-07T12:00:00Z", "decision": null }
 ```
 
@@ -439,7 +483,7 @@ timestamp.
 | `api` / `worker` restart continuously right after `up` | The index files are missing. Run `make build-index` on the host (it creates `build/chunks.jsonl`), then `docker compose up -d`. |
 | `GET /ready` → 503, `vector_index` error | The `chunk` table has no embedded rows. Finish `make build-index` (the `embed-chunks` stage). |
 | `make embed-chunks` hits `CUDA out of memory` on a 4 GB GPU | Lower `EMBEDDING_BATCH_SIZE` in `.env` (try `8` or `16` as a starting point — not yet benchmarked on the RTX 3050), or force CPU with `EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`. Adaptive backoff also halves the batch size automatically down to `1` and falls back to CPU when `EMBEDDING_DEVICE=auto`. |
-| Assessments always return `insufficient_information` | Check `/ready` first. If the index is fine, the retrieval pre-filter may be selecting nothing — see [`RETRIEVAL_NODE.md`](RETRIEVAL_NODE.md). |
+| Assessments always return `insufficient_information` | If `clarification_exhausted` is `true` and `context_sufficient` is `null`, the narrative omitted facts required by `intake` and hit the non-interactive clarification cap before retrieval ran (§8). Otherwise check `/ready`; if the index is fine, the retrieval pre-filter may be selecting nothing — see [`RETRIEVAL_NODE.md`](RETRIEVAL_NODE.md). |
 | Many claims `failed` with a provider `429` | The pinned provider is rate-limiting a sustained run. Use a quieter route, or raise `ASSESSMENT_RETRY_BACKOFF_SECONDS` / `ASSESSMENT_MAX_RETRIES` in `.env` ([`END_TO_END_EVALUATION.md`](END_TO_END_EVALUATION.md), arm 3). |
 | ~10% of a batch `failed` at intake | The fast model returned empty structured output on that route — a known robustness gap ([`PERFORMANCE.md`](PERFORMANCE.md), finding 6). A different fast route usually recovers them. |
 | `make test-integration` hangs at `pending` | A Compose `worker` is draining the test queue. `docker compose stop worker` first. |
