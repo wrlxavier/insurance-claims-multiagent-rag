@@ -184,6 +184,7 @@ module = [
     # Optional `embed` dependency group -- not installed in the default env that
     # `make typecheck` / CI run against.
     "sentence_transformers.*",
+    "torch.*",
     # transformers ships no py.typed marker either -- the optional runtime
     # prompt-injection classifier's only import from it ([M5-08 Appendix]).
     "transformers.*",

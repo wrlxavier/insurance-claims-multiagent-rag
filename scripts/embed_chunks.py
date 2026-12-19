@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Embed the chunk corpus and record the cold-run embedding cost -- [M3-02].
 
-Composes the real embedder with the cache and runs the resumable pipeline:
-``CachingEmbedder(SentenceTransformerEmbedder(...))`` ->
+Composes the real embedder (loaded lazily on the first cache miss) with the
+cache and runs the resumable pipeline:
+``CachingEmbedder(_LazySentenceTransformerEmbedder(...))`` ->
 [infrastructure.rag.embedding_pipeline.embed_missing_chunks]. The cursor is
 ``WHERE embedding IS NULL``, so a re-run only embeds what is left.
 
@@ -30,6 +31,7 @@ import argparse
 import importlib.metadata
 import platform
 import time
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -73,6 +75,74 @@ class _Encoding(Protocol):
 
 class _Tokenizer(Protocol):
     def encode(self, sequence: str) -> _Encoding: ...
+
+
+class _DeviceEmbedder(Embedder, Protocol):
+    @property
+    def device(self) -> str: ...
+
+
+class _LazySentenceTransformerEmbedder:
+    """Construct ``SentenceTransformerEmbedder`` only on the first cache miss.
+
+    Mirrors ``scripts/eval_retrieval.py::_LazyEmbedder``: on a 100% cache-hit
+    replay, ``CachingEmbedder`` never calls ``embed``, so ``torch`` and the
+    model weights are never imported or loaded into RAM/VRAM.
+    """
+
+    def __init__(
+        self,
+        *,
+        batch_size: int,
+        device: str | None,
+        factory: Callable[[], _DeviceEmbedder] | None = None,
+    ) -> None:
+        self._batch_size = batch_size
+        self._device = device
+        self._factory = factory
+        self._real: _DeviceEmbedder | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        """Whether the underlying model embedder has been constructed."""
+        return self._real is not None
+
+    @property
+    def device(self) -> str:
+        """The loaded model's device, or a sentinel if only the cache ran."""
+        if self._real is None:
+            return "cache (model not loaded)"
+        return self._real.device
+
+    def _get(self) -> _DeviceEmbedder:
+        if self._real is None:
+            if self._factory is not None:
+                self._real = self._factory()
+            else:
+                # Imported here so `--dry-run` and 100% cache-hit replays stay
+                # importable and torch-free without the optional `embed` group.
+                from infrastructure.rag.sentence_transformer_embedder import (
+                    SentenceTransformerEmbedder,
+                )
+
+                self._real = SentenceTransformerEmbedder(
+                    batch_size=self._batch_size,
+                    device=self._device,
+                )
+        return self._real
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        """Delegate embedding to the lazily constructed model."""
+        return self._get().embed(texts)
+
+    def fallback_to_cpu(self) -> bool:
+        """Delegate CPU fallback once the underlying model has been loaded."""
+        if self._real is None:
+            return False
+        fallback = getattr(self._real, "fallback_to_cpu", None)
+        if callable(fallback):
+            return bool(fallback())
+        return False
 
 
 class EmbeddingCostReport(BaseModel):
@@ -310,7 +380,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--device",
         default=None,
-        help="force a sentence-transformers device (e.g. 'cpu'); default auto",
+        help=(
+            "force a sentence-transformers device ('auto', 'cpu', 'cuda', ...); "
+            "overrides EMBEDDING_DEVICE"
+        ),
     )
     return parser.parse_args()
 
@@ -328,7 +401,11 @@ def main() -> None:
         return
 
     counts = passage_token_counts(records, tokenizer)
-    batch_size = get_embedding_settings().embedding_batch_size
+    embedding_settings = get_embedding_settings()
+    batch_size = embedding_settings.embedding_batch_size
+    device = (
+        args.device if args.device is not None else embedding_settings.embedding_device
+    )
 
     engine = create_engine_from_settings()
     session = create_session_factory(engine=engine)()
@@ -347,13 +424,7 @@ def main() -> None:
 
         versions = server_versions(session)
 
-        # Imported here so `--dry-run` and every code path above stay importable
-        # without the optional `embed` group.
-        from infrastructure.rag.sentence_transformer_embedder import (
-            SentenceTransformerEmbedder,
-        )
-
-        inner = SentenceTransformerEmbedder(batch_size=batch_size, device=args.device)
+        inner = _LazySentenceTransformerEmbedder(batch_size=batch_size, device=device)
         embedder = CachingEmbedder(inner)
         run, wall = run_embed_chunks(session, embedder, batch_size=batch_size)
         report = build_report(

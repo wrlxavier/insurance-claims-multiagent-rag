@@ -17,7 +17,10 @@ from infrastructure.rag.embedding_config import (
     EMBEDDING_MODEL_ID,
     EMBEDDING_MODEL_REVISION,
 )
-from infrastructure.rag.sentence_transformer_embedder import SentenceTransformerEmbedder
+from infrastructure.rag.sentence_transformer_embedder import (
+    SentenceTransformerEmbedder,
+    resolve_embedding_device,
+)
 
 
 class _FakeModel:
@@ -35,9 +38,16 @@ class _FakeModel:
             "revision": revision,
             "trust_remote_code": trust_remote_code,
         }
+        self.requested_device = device
         self.device = device or "cpu"
         self.width = width
+        self.moved_to: list[str] = []
         self.encode_calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def to(self, device: str) -> "_FakeModel":
+        self.moved_to.append(device)
+        self.device = device
+        return self
 
     def encode(self, texts: Sequence[str], **kwargs: object) -> list[list[float]]:
         self.encode_calls.append((list(texts), kwargs))
@@ -152,3 +162,94 @@ def test_wrong_width_vector_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None
 
     with pytest.raises(ValueError, match=f"expected {EMBEDDING_DIMENSIONS}"):
         SentenceTransformerEmbedder().embed(["x"])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("auto", None),
+        ("AUTO", None),
+        ("cpu", "cpu"),
+        ("cuda", "cuda"),
+        ("cuda:0", "cuda:0"),
+    ],
+)
+def test_resolve_embedding_device(raw: str | None, expected: str | None) -> None:
+    assert resolve_embedding_device(raw) == expected
+
+
+@pytest.mark.unit
+def test_auto_device_maps_to_none_and_allows_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[_FakeModel] = []
+    cache_clears = 0
+
+    def factory(
+        model_id: str, *, revision: str, trust_remote_code: bool, device: str | None
+    ) -> _FakeModel:
+        model = _FakeModel(
+            model_id,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+            device=device,
+        )
+        model.device = "cuda:0"
+        created.append(model)
+        return model
+
+    def clear_cache() -> None:
+        nonlocal cache_clears
+        cache_clears += 1
+
+    _install_fake(monkeypatch, factory)
+    monkeypatch.setattr(
+        "infrastructure.rag.sentence_transformer_embedder._empty_cuda_cache",
+        clear_cache,
+    )
+
+    embedder = SentenceTransformerEmbedder(device="auto")
+    assert created[0].requested_device is None
+    assert embedder.device == "cuda:0"
+
+    assert embedder.fallback_to_cpu() is True
+    assert embedder.device == "cpu"
+    assert created[0].moved_to == ["cpu"]
+    assert cache_clears == 1
+    assert embedder.fallback_to_cpu() is False
+
+
+@pytest.mark.unit
+def test_explicit_cuda_disables_cpu_fallback_unless_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[_FakeModel] = []
+
+    def factory(
+        model_id: str, *, revision: str, trust_remote_code: bool, device: str | None
+    ) -> _FakeModel:
+        model = _FakeModel(
+            model_id,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+            device=device,
+        )
+        created.append(model)
+        return model
+
+    _install_fake(monkeypatch, factory)
+    monkeypatch.setattr(
+        "infrastructure.rag.sentence_transformer_embedder._empty_cuda_cache",
+        lambda: None,
+    )
+
+    strict = SentenceTransformerEmbedder(device="cuda")
+    assert created[0].requested_device == "cuda"
+    assert strict.fallback_to_cpu() is False
+    assert strict.device == "cuda"
+
+    opted_in = SentenceTransformerEmbedder(device="cuda", allow_cpu_fallback=True)
+    assert opted_in.fallback_to_cpu() is True
+    assert opted_in.device == "cpu"

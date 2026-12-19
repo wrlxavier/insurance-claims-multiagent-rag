@@ -394,6 +394,15 @@ class EmbeddingSettings(BaseSettings):
     # default in infrastructure.rag.embedding_pipeline.
     embedding_batch_size: int = Field(alias="EMBEDDING_BATCH_SIZE", default=64)
 
+    # Torch device used by `make embed-chunks`: "auto" (CUDA if available, else
+    # CPU, with CPU fallback if CUDA OOM persists at batch_size=1), "cpu", or
+    # "cuda" (no silent CPU fallback). Like EMBEDDING_BATCH_SIZE, this is a pure
+    # operational lever with no effect on the stored vectors and is deliberately
+    # excluded from embedding_config.config_fingerprint() per [M1-09].
+    embedding_device: Literal["auto", "cpu", "cuda"] = Field(
+        alias="EMBEDDING_DEVICE", default="auto"
+    )
+
 
 class QueueSettings(BaseSettings):
     """Settings for the [M5-05] asynchronous-processing queue.

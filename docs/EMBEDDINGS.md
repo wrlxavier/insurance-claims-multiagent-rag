@@ -165,16 +165,22 @@ index limit too, but half-precision storage is the project default.
   (`tests/integration/test_chunk_embedding.py::test_interrupt_mid_corpus_then_resume`).
   `upsert_chunks` deliberately never writes `embedding`, so a metadata refresh
   does not reset the cursor.
-- **Retry policy — reused, with a caveat.** Each embed call is wrapped in the
+- **Retry policy and CUDA OOM backoff.** Each embed call is wrapped in the
   shared 3-attempt / 5s policy (`application.use_cases.llm_retry_defaults`),
   re-raising on exhaustion. The [M3-02] DoD allows a different policy "if
   embedding rate limits justify" one: they do not, because the pinned model
   runs **in-process** — there is no API and no rate limit. The policy is kept
   unchanged anyway, for uniformity with every other batch job and as thin cover
-  for a transient local failure (a first-call model load, an OOM that clears),
-  and so nothing changes if a remote embedding API is swapped in later. What
-  actually makes an interrupted run safe is the resumable cursor, not the
-  retry.
+  for a transient local failure (a first-call model load), and so nothing
+  changes if a remote embedding API is swapped in later.
+  `torch.cuda.OutOfMemoryError` bypasses that retry immediately (no 5 s sleeps
+  at the same failing allocation): `embed_batches` clears the CUDA cache and
+  progressively halves the batch size (`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`)
+  for the rest of the run. If OOM persists at `batch_size=1` and automatic
+  device selection (`EMBEDDING_DEVICE=auto`) is active, it falls back to CPU
+  and restores the configured `batch_size`; an explicit `EMBEDDING_DEVICE=cuda`
+  re-raises instead of falling back silently. What actually makes an
+  interrupted run safe is the resumable cursor, not the retry.
 - **No live model in tests.** Unit and integration tests drive the pipeline
   with a deterministic `FakeEmbedder`, per the [M1-05b]/[M1-04d] precedent — no
   live model call anywhere in the suite.
@@ -198,9 +204,11 @@ Two Make targets, composable into [M3-08]'s `make build-index`:
   (`upsert_chunks` — idempotent on the deterministic `chunk_id`, and it never
   writes `embedding`).
 - `make embed-chunks` (depends on `load-chunks`) composes
-  `CachingEmbedder(SentenceTransformerEmbedder(...))`, runs `embed_missing_chunks`,
-  and writes the cost report below. If no chunk is missing a vector it exits
-  before loading the model, so chaining it into `build-index` is cheap.
+  `CachingEmbedder` around a lazily constructed `SentenceTransformerEmbedder`,
+  runs `embed_missing_chunks`, and writes the cost report below. If no chunk is
+  missing a vector it exits before touching the cache or model; on a 100%
+  cache-hit replay it fills Postgres from `cache.jsonl` without ever importing
+  `torch` or loading model weights into RAM/VRAM.
 
 **`trust_remote_code` and the `transformers` pin.** On the first run the model's
 `configuration.py` / `modeling.py` are fetched and executed from
@@ -313,17 +321,19 @@ anything folded into `config_fingerprint()` is design and stays in code.
 | `EMBEDDING_MAX_INPUT_TOKENS` | `embedding_config.py` | code constant | model capability fact; drives the input-length check |
 | `EMBEDDING_TRUST_REMOTE_CODE` | `embedding_config.py` | code constant | security-sensitive, bound to the revision — must not be `.env`-flippable |
 | **`EMBEDDING_BATCH_SIZE`** | was `embedding_pipeline.py`; now **`.env`** via `EmbeddingSettings` (default 64) | **`.env` knob** | pure throughput / memory lever, excluded from the fingerprint; the direct analog of `LLM_CLASSIFICATION_MAX_WORKERS` |
-| embedding worker count | — | no knob | the pipeline is single-threaded in-process; `sentence-transformers` owns its own intra-op parallelism. The only levers are `EMBEDDING_BATCH_SIZE` and the device (`SentenceTransformerEmbedder(device=...)`, auto cuda/cpu) |
+| **`EMBEDDING_DEVICE`** | `.env` via `EmbeddingSettings` (default `auto`: `auto` / `cpu` / `cuda`) | **`.env` knob** | pure operational lever (device choice does not affect stored vector values), excluded from `config_fingerprint()`; `--device` on `scripts/embed_chunks.py` overrides it |
+| embedding worker count | — | no knob | the pipeline is single-threaded in-process; `sentence-transformers` owns its own intra-op parallelism. The only levers are `EMBEDDING_BATCH_SIZE` and `EMBEDDING_DEVICE` |
 | `EMBEDDING_RETRY_MAX_ATTEMPTS` / `_DELAY_SECONDS` | alias of `llm_retry_defaults` | code constant (shared) | repo-wide shared policy; an in-process model has no rate limit to tune against |
 | `EMBEDDING_CACHE_PATH` | `embedding_cache.py` | code constant | path convention, gitignored, not environment-varying |
 | `HNSW_M`, `HNSW_EF_CONSTRUCTION` | `ann_index.py` | code constant | change the index and therefore any published Recall@k; [M3-08]'s to tune |
 | `HNSW_EF_SEARCH`, `HNSW_ITERATIVE_SCAN` | `ann_index.py` | code constant | change what a filtered search *returns*; `strict_order` is a correctness default that must not be weakened from `.env` |
 | `INDEX_NAME` | `ann_index.py` | code constant | an identifier, not a tunable |
 
-Net: exactly one constant moved (`EMBEDDING_BATCH_SIZE`). `.env` and `.env.example`
-carry that one new key in exact parity (a `skipif`-guarded parity test in
-`tests/unit/infrastructure/config/test_settings.py` checks it locally; CI has no
-`.env`).
+Net: two operational knobs live in `.env` (`EMBEDDING_BATCH_SIZE` and
+`EMBEDDING_DEVICE`), both excluded from `config_fingerprint()`. `.env` and
+`.env.example` carry those keys in exact parity (a `skipif`-guarded parity test
+in `tests/unit/infrastructure/config/test_settings.py` checks it locally; CI has
+no `.env`).
 
 ## The HNSW ANN index over `chunk.embedding`
 
