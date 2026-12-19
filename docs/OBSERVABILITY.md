@@ -55,18 +55,26 @@ and the `(state, runtime) -> dict` convention are untouched by this issue.
 
 ```bash
 cp .env.example .env                       # fill the five values below and set TRACING_ENABLED=true
-docker compose --profile tracing up -d     # postgres + redis + the 4 langfuse services
+
+# Bare-metal dev loop (avoids port 8000 conflict with containerised api):
+docker compose --profile tracing up -d postgres redis langfuse-web langfuse-worker clickhouse minio
 make migrate && make setup-checkpointer
 make serve                                 # one shell
 make worker                                # another
+
+# Or, with the full Compose stack (index already built per GETTING_STARTED.md §4):
+# docker compose --profile tracing up -d
 ```
 
-Open <http://localhost:3000> and sign in with `LANGFUSE_INIT_USER_EMAIL` /
-`LANGFUSE_INIT_USER_PASSWORD`.
+Open <http://localhost:3000>. `LANGFUSE_INIT_USER_EMAIL` and
+`LANGFUSE_INIT_USER_PASSWORD` ship blank in `.env.example`: set them before
+first boot to bootstrap a headless login, or create an account in the UI on
+first visit.
 
-**Five `.env` values have no safe default.** Compose leaves them optional
-during parsing (`${VAR:-}`) so `docker compose up -d postgres redis` works on a
-clean clone without them, while the `tracing` profile's `langfuse-env-check`
+**Five `.env` values have no safe default** (all five ship blank in
+`.env.example`). Compose leaves them optional during parsing (`${VAR:-}`) so
+`docker compose up -d postgres redis` and untraced `docker compose up -d` work
+on a clean clone without them, while the `tracing` profile's `langfuse-env-check`
 init service refuses to start without all five — printing each missing
 variable, so you find out at `up`, not at the first missing trace:
 
@@ -78,15 +86,21 @@ openssl rand -hex 32   # LANGFUSE_ENCRYPTION_KEY
 #   LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY
 ```
 
+`LANGFUSE_CLICKHOUSE_PASSWORD` and `LANGFUSE_MINIO_ROOT_PASSWORD` also ship
+blank in `.env.example` and fall back to Compose's local defaults
+(`clickhouse` / `miniosecret`); override them in `.env` if you want non-default
+passwords.
+
 The key pair is **seeded into the server**, not read from it: compose passes it
 as `LANGFUSE_INIT_PROJECT_PUBLIC_KEY` / `_SECRET_KEY`, so on a fresh volume the
-project is created holding exactly the keys the application is already
-configured with. There is no key-copying step and no click-through.
+project is created holding exactly the keys you set in `.env`. There is no
+key-copying step and no click-through.
 
 Leaving `TRACING_ENABLED=false` (and the pair empty) is the supported "no
 tracing" state, and it is what `.env.example` ships: `docker compose up -d` (no
-profile) then brings up postgres and redis exactly as before, and the service
-runs untraced.
+profile) brings up `postgres`, `redis`, `migrate`, `api`, and `worker` without
+the tracing services (use `docker compose up -d postgres redis` for infra
+only), and the service runs untraced.
 
 **On an existing Postgres volume**, `initdb` will not re-run, so create the
 database by hand once:
@@ -167,8 +181,10 @@ export retries. The graph runs the identical code path; `GraphContext.tracer` is
 a null object, so nodes do not branch on whether tracing is on.
 
 Tracing is also optional at the infrastructure layer: the langfuse services sit
-behind a Compose **profile**, so plain `docker compose up -d` is still exactly
-postgres + redis.
+behind a Compose **profile**, so plain `docker compose up -d` starts only the
+core stack (`postgres`, `redis`, `migrate`, `api`, `worker`) without any
+Langfuse service (and `docker compose up -d postgres redis` starts only the
+database and queue).
 
 Two consequences worth stating plainly:
 
