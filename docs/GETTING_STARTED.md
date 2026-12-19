@@ -163,10 +163,20 @@ docker compose up -d --build
 run over the full corpus is ~41 minutes of CPU time. To skip it, run
 `make fetch-embedding-cache` (or `make fetch-demo-artifacts`, which does step 2
 and the cache in one) *before* `make build-index` — with the cache in place the
-embed step re-fills every vector from disk in seconds. That download depends on
-a published `m3-embedding-cache-v1` release; until the maintainer publishes it,
-the fetch fails with a clear message and `make build-index` falls through to the
-real cold embed ([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode").
+embed step re-fills every vector from disk in seconds without loading PyTorch
+weights. That download depends on a published `m3-embedding-cache-v1` release;
+until the maintainer publishes it, the fetch fails with a clear message and
+`make build-index` falls through to the real cold embed
+([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode").
+
+On a **4 GB VRAM GPU** (e.g. RTX 3050 Laptop, ~3.7 GiB usable), the default
+`EMBEDDING_BATCH_SIZE=64` can trigger `torch.OutOfMemoryError`. `make embed-chunks`
+clears the CUDA cache and halves the batch size automatically
+(`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`), falling back to CPU if OOM persists at
+`batch_size=1` when `EMBEDDING_DEVICE=auto` (the default). To avoid initial OOM
+retries, try `EMBEDDING_BATCH_SIZE=8` or `16` in `.env` as a starting point
+(not yet benchmarked on the RTX 3050), or force CPU directly with
+`EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`.
 
 **About step 4.** `docker compose up -d --build` builds
 `insurance-claims-assessment:local`, runs the one-shot `migrate` service
@@ -417,6 +427,7 @@ timestamp.
 | --- | --- |
 | `api` / `worker` restart continuously right after `up` | The index files are missing. Run `make build-index` on the host (it creates `build/chunks.jsonl`), then `docker compose up -d`. |
 | `GET /ready` → 503, `vector_index` error | The `chunk` table has no embedded rows. Finish `make build-index` (the `embed-chunks` stage). |
+| `make embed-chunks` hits `CUDA out of memory` on a 4 GB GPU | Lower `EMBEDDING_BATCH_SIZE` in `.env` (try `8` or `16` as a starting point — not yet benchmarked on the RTX 3050), or force CPU with `EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`. Adaptive backoff also halves the batch size automatically down to `1` and falls back to CPU when `EMBEDDING_DEVICE=auto`. |
 | Assessments always return `insufficient_information` | Check `/ready` first. If the index is fine, the retrieval pre-filter may be selecting nothing — see [`RETRIEVAL_NODE.md`](RETRIEVAL_NODE.md). |
 | Many claims `failed` with a provider `429` | The pinned provider is rate-limiting a sustained run. Use a quieter route, or raise `ASSESSMENT_RETRY_BACKOFF_SECONDS` / `ASSESSMENT_MAX_RETRIES` in `.env` ([`END_TO_END_EVALUATION.md`](END_TO_END_EVALUATION.md), arm 3). |
 | ~10% of a batch `failed` at intake | The fast model returned empty structured output on that route — a known robustness gap ([`PERFORMANCE.md`](PERFORMANCE.md), finding 6). A different fast route usually recovers them. |

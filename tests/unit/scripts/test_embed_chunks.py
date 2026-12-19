@@ -4,10 +4,15 @@ The dollar-cost and report-shape logic, with no model and no database. The real
 cold run is a manual step (like scripts/benchmark_ann_index.py's real-DB run).
 """
 
+import builtins
+import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from scripts.embed_chunks import (
+    _LazySentenceTransformerEmbedder,
     build_cost_note,
     build_report,
     dry_run_summary,
@@ -15,6 +20,7 @@ from scripts.embed_chunks import (
 )
 
 from infrastructure.rag.chunk_schema import SCHEMA_VERSION, ChunkRecord
+from infrastructure.rag.embedding_cache import CachingEmbedder
 from infrastructure.rag.embedding_config import EMBEDDING_MODEL_ID
 from infrastructure.rag.embedding_pipeline import EmbeddingRun
 
@@ -149,3 +155,83 @@ def test_markdown_report_has_the_headline_sections() -> None:
     assert "$0.00" in md
     assert "## Run configuration" in md
     assert "0 / 4540" in md
+
+
+class _FakeDeviceEmbedder:
+    def __init__(self) -> None:
+        self.device = "cuda:0"
+        self.calls: list[list[str]] = []
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        self.calls.append(list(texts))
+        return [[0.5, 0.5] for _ in texts]
+
+    def fallback_to_cpu(self) -> bool:
+        if self.device == "cpu":
+            return False
+        self.device = "cpu"
+        return True
+
+
+@pytest.mark.unit
+def test_lazy_embedder_never_loads_model_on_warm_cache_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_path = tmp_path / "cache.jsonl"
+    CachingEmbedder(_FakeDeviceEmbedder(), cache_path=cache_path).embed(["a", "b"])
+
+    real_import = builtins.__import__
+
+    def block_embed_imports(name: str, *args: object, **kwargs: object) -> object:
+        if name.startswith(
+            (
+                "torch",
+                "sentence_transformers",
+                "infrastructure.rag.sentence_transformer",
+            )
+        ):
+            raise AssertionError(f"unexpected eager import: {name}")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(builtins, "__import__", block_embed_imports)
+    monkeypatch.delitem(
+        sys.modules,
+        "infrastructure.rag.sentence_transformer_embedder",
+        raising=False,
+    )
+
+    lazy = _LazySentenceTransformerEmbedder(batch_size=64, device="auto")
+    cached = CachingEmbedder(lazy, cache_path=cache_path)
+
+    assert cached.embed(["a", "b"]) == [[0.5, 0.5], [0.5, 0.5]]
+    assert lazy.is_loaded is False
+    assert lazy.device == "cache (model not loaded)"
+    assert lazy.fallback_to_cpu() is False
+    assert (cached.hits, cached.misses) == (2, 0)
+
+
+@pytest.mark.unit
+def test_lazy_embedder_loads_once_on_miss_and_delegates_fallback(
+    tmp_path: Path,
+) -> None:
+    created: list[_FakeDeviceEmbedder] = []
+
+    def factory() -> _FakeDeviceEmbedder:
+        instance = _FakeDeviceEmbedder()
+        created.append(instance)
+        return instance
+
+    lazy = _LazySentenceTransformerEmbedder(
+        batch_size=16, device="auto", factory=factory
+    )
+    cached = CachingEmbedder(lazy, cache_path=tmp_path / "cache.jsonl")
+
+    assert lazy.is_loaded is False
+    assert cached.embed(["first"]) == [[0.5, 0.5]]
+    assert cached.embed(["second"]) == [[0.5, 0.5]]
+
+    assert len(created) == 1
+    assert lazy.is_loaded is True
+    assert lazy.device == "cuda:0"
+    assert cached.fallback_to_cpu() is True
+    assert lazy.device == "cpu"

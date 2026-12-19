@@ -139,3 +139,51 @@ def test_config_change_invalidates_the_cache(
     CachingEmbedder(cold_inner, cache_path=cache_path).embed(["cláusula"])
 
     assert cold_inner.embedded == ["cláusula"]
+
+
+@pytest.mark.unit
+def test_fallback_to_cpu_delegates_to_inner_when_supported(tmp_path: Path) -> None:
+    cache_path = tmp_path / "cache.jsonl"
+
+    plain = CachingEmbedder(CountingEmbedder(), cache_path=cache_path)
+    assert plain.fallback_to_cpu() is False
+
+    class _FallbackEmbedder(CountingEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fell_back = False
+
+        def fallback_to_cpu(self) -> bool:
+            self.fell_back = True
+            return True
+
+    inner = _FallbackEmbedder()
+    cached = CachingEmbedder(inner, cache_path=cache_path)
+    assert cached.fallback_to_cpu() is True
+    assert inner.fell_back is True
+
+
+@pytest.mark.unit
+def test_failed_inner_embed_does_not_count_hits_or_misses(tmp_path: Path) -> None:
+    cache_path = tmp_path / "cache.jsonl"
+    CachingEmbedder(CountingEmbedder(), cache_path=cache_path).embed(["cached"])
+
+    class _FailOnceEmbedder(CountingEmbedder):
+        def __init__(self) -> None:
+            super().__init__()
+            self._should_fail = True
+
+        def embed(self, texts: Sequence[str]) -> list[list[float]]:
+            if self._should_fail:
+                self._should_fail = False
+                raise RuntimeError("boom")
+            return super().embed(texts)
+
+    embedder = CachingEmbedder(_FailOnceEmbedder(), cache_path=cache_path)
+    with pytest.raises(RuntimeError, match="boom"):
+        embedder.embed(["cached", "missing"])
+
+    assert (embedder.hits, embedder.misses) == (0, 0)
+
+    embedder.embed(["cached", "missing"])
+    assert (embedder.hits, embedder.misses) == (1, 1)

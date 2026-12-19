@@ -22,7 +22,22 @@ from infrastructure.rag.embedding_config import (
     EMBEDDING_TRUST_REMOTE_CODE,
     NORMALIZE_EMBEDDINGS,
 )
-from infrastructure.rag.embedding_pipeline import EMBEDDING_BATCH_SIZE
+from infrastructure.rag.embedding_pipeline import (
+    EMBEDDING_BATCH_SIZE,
+    _empty_cuda_cache,
+)
+
+
+def resolve_embedding_device(device: str | None) -> str | None:
+    """Normalize a configured embedding device for ``sentence-transformers``.
+
+    ``None`` and ``"auto"`` both map to ``None`` (auto-select CUDA when
+    available, else CPU); concrete device strings such as ``"cpu"``, ``"cuda"``
+    or ``"cuda:0"`` pass through unchanged.
+    """
+    if device is None or device.strip().lower() == "auto":
+        return None
+    return device
 
 
 class SentenceTransformerEmbedder:
@@ -33,11 +48,19 @@ class SentenceTransformerEmbedder:
         *,
         batch_size: int = EMBEDDING_BATCH_SIZE,
         device: str | None = None,
+        allow_cpu_fallback: bool | None = None,
     ) -> None:
         """Load the pinned model at its pinned revision.
 
-        ``device`` is passed straight to ``sentence-transformers`` -- ``None``
-        auto-selects (CUDA if available, else CPU); pass ``"cpu"`` to force it.
+        ``device`` is normalized with :func:`resolve_embedding_device` and
+        passed to ``sentence-transformers`` -- ``None`` and ``"auto"`` both
+        auto-select (CUDA if available, else CPU); pass ``"cpu"`` or ``"cuda"``
+        to force a device.
+
+        When ``allow_cpu_fallback`` is ``None`` (the default), automatic CPU
+        fallback on persistent CUDA OOM at ``batch_size=1`` is enabled only for
+        automatic device selection (``None`` / ``"auto"``) and disabled when
+        the caller explicitly pinned a device.
         """
         try:
             from sentence_transformers import SentenceTransformer
@@ -48,18 +71,36 @@ class SentenceTransformerEmbedder:
                 "`uv run --group embed`) or `uv sync --group embed` first."
             ) from exc
 
+        resolved_device = resolve_embedding_device(device)
         self._batch_size = batch_size
+        self._allow_cpu_fallback = (
+            resolved_device is None
+            if allow_cpu_fallback is None
+            else allow_cpu_fallback
+        )
         self._model = SentenceTransformer(
             EMBEDDING_MODEL_ID,
             revision=EMBEDDING_MODEL_REVISION,
             trust_remote_code=EMBEDDING_TRUST_REMOTE_CODE,
-            device=device,
+            device=resolved_device,
         )
 
     @property
     def device(self) -> str:
         """The torch device the model ended up on, e.g. ``"cpu"`` / ``"cuda:0"``."""
         return str(self._model.device)
+
+    def fallback_to_cpu(self) -> bool:
+        """Move the loaded model to CPU when automatic fallback is allowed.
+
+        Returns ``True`` if the model moved from a non-CPU device to CPU, or
+        ``False`` if fallback is disabled or the model is already on CPU.
+        """
+        if not self._allow_cpu_fallback or self.device == "cpu":
+            return False
+        self._model = self._model.to("cpu")
+        _empty_cuda_cache()
+        return True
 
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         """Return one L2-normalised vector per text, in input order."""
