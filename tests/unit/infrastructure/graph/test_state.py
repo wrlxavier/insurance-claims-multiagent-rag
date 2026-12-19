@@ -49,6 +49,19 @@ def test_citation_accepts_a_full_row() -> None:
 
     assert citation.clause_type is ClauseType.COVERAGE
     assert citation.relevance_score == 0.83
+    assert citation.retrieval_source == "rerank"
+
+
+@pytest.mark.unit
+def test_citation_accepts_co_retrieved_exclusion_with_null_score() -> None:
+    citation = _citation(
+        clause_type=ClauseType.EXCLUSION,
+        relevance_score=None,
+        retrieval_source="exclusion_co_retrieval",
+    )
+
+    assert citation.relevance_score is None
+    assert citation.retrieval_source == "exclusion_co_retrieval"
 
 
 @pytest.mark.unit
@@ -62,6 +75,23 @@ def test_citation_rejects_an_empty_identifier(field: str) -> None:
 def test_citation_rejects_a_negative_relevance_score() -> None:
     with pytest.raises(ValidationError):
         _citation(relevance_score=-0.1)
+
+
+@pytest.mark.unit
+def test_citation_rejects_unknown_retrieval_source() -> None:
+    with pytest.raises(ValidationError):
+        _citation(retrieval_source="hybrid")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("score", [0.0, 0.5])
+def test_citation_rejects_co_retrieved_exclusion_with_a_score(score: float) -> None:
+    with pytest.raises(ValidationError):
+        _citation(
+            clause_type=ClauseType.EXCLUSION,
+            relevance_score=score,
+            retrieval_source="exclusion_co_retrieval",
+        )
 
 
 @pytest.mark.unit
@@ -223,6 +253,11 @@ def test_human_decision_edit_round_trips_the_revision() -> None:
     "model",
     [
         _citation(),
+        _citation(
+            clause_type=ClauseType.EXCLUSION,
+            relevance_score=None,
+            retrieval_source="exclusion_co_retrieval",
+        ),
         AuditEvent(
             node="compatibility",
             action="assess",

@@ -30,6 +30,7 @@ from typing import Annotated, Literal, NamedTuple, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from domain.citation import RetrievalSource
 from domain.clause_classification import ClauseType
 from domain.verdict import Verdict
 
@@ -45,9 +46,10 @@ class Citation(BaseModel):
     ``excerpt`` is a quoted span of the clause as a human reads it -- the
     chunk ``display_text`` ([infrastructure.rag.chunk_schema]), never the
     breadcrumb-prefixed string the embedding model saw. ``relevance_score``
-    is the ranker's score for this clause against the query; the retrieval
-    node ([M4-04]) supplies it (the retrieval interface itself returns only
-    clause ids).
+    is the cross-encoder reranker's score for this clause against the query
+    (clamped to ``>= 0.0``), or ``None`` when the clause was structurally
+    injected by exclusion co-retrieval without passing through the
+    cross-encoder (``retrieval_source == "exclusion_co_retrieval"``).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -56,8 +58,20 @@ class Citation(BaseModel):
     document_id: _NonEmptyStr
     susep_process: _NonEmptyStr
     clause_type: ClauseType
-    relevance_score: float = Field(ge=0.0)
+    relevance_score: float | None = Field(default=None, ge=0.0)
+    retrieval_source: RetrievalSource = "rerank"
     excerpt: str
+
+    @model_validator(mode="after")
+    def _check_co_retrieved_has_no_score(self) -> "Citation":
+        if (
+            self.retrieval_source == "exclusion_co_retrieval"
+            and self.relevance_score is not None
+        ):
+            raise ValueError(
+                "exclusion_co_retrieval citations must have relevance_score=None"
+            )
+        return self
 
 
 class TokenUsage(BaseModel):

@@ -487,11 +487,21 @@ index artifact rather than a property of the retriever. See
 
 ## Still deferred in [M3-02]
 
-One item remains open:
+Two items remain open:
 
 - **Stale vector on a changed `embedded_text`** ("What it does *not* fix" above)
   — a chunk whose text changes under a stable `chunk_id` keeps its old vector.
   Needs a stored content hash or a null-on-change step.
+- **Cache-v2 coordination for upstream text cleanup (#162)** — fixing residual
+  mid-word hyphenation breaks (`extraction.py` / `normalization.py`) or
+  section-local repeated headers (`boilerplate_removal.py`) alters
+  `ChunkRecord.text` in `build/chunks.jsonl`, which changes
+  `CachingEmbedder`'s `sha256(fingerprint · text)` keys and **invalidates
+  `m3-embedding-cache-v1`**. Any such change must bump
+  `NORMALIZATION_VERSION` / `BOILERPLATE_REMOVAL_VERSION`, rebuild the corpus
+  and embeddings (without leaving stale vectors in Postgres), and publish a
+  paired corpus release + `m3-embedding-cache-v2` (`docs/PARSING.md`,
+  "Deferred text cleanup and cache-v2 impact (#162)").
 
 **Closed (2026-08-30, [M3-08]):** the ANN-earns-its-place check on *real*
 embeddings — see "Does the ANN index earn its place? Second measurement" above.

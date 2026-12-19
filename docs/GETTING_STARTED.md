@@ -393,7 +393,7 @@ would be paid — see [`SCOPE.md`](SCOPE.md)):
       "document_id": "1",
       "susep_process": "15414.610650/2024-59", "clause_type": "coverage",
       "excerpt": "A presente cobertura tem por objetivo indenizar o proprietário pelos prejuízos que venha sofrer em consequência de danos materiais ao veículo segurado, provenientes de: a) colisão, abalroamento ou capotagem acidentais; ...",
-      "relevance_score": 0.83 }
+      "relevance_score": 0.83, "retrieval_source": "rerank" }
   ],
   "consistency_flags": [],
   "context_sufficient": true, "clarification_exhausted": false,

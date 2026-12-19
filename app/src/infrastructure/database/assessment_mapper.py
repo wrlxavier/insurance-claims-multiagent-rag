@@ -28,7 +28,7 @@ from typing import Literal, cast
 from application.assessment_record import AssessmentRecord, AssessmentStatus
 from application.consistency_flag import ConsistencyFlag
 from domain.assessment import Assessment
-from domain.citation import Citation
+from domain.citation import Citation, RetrievalSource
 from domain.clause_classification import ClauseType
 from domain.human_decision import DecisionOutcome, HumanDecision
 from domain.susep_process import SusepProcess
@@ -52,6 +52,28 @@ def _require_number(data: Mapping[str, object], key: str) -> float:
     return float(value)
 
 
+def _optional_number(data: Mapping[str, object], key: str) -> float | None:
+    """Read an optional numeric field from a JSON object (``None`` allowed)."""
+    value = data.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"expected a number or null for {key!r}, got {value!r}")
+    return float(value)
+
+
+def _retrieval_source(data: Mapping[str, object]) -> RetrievalSource:
+    """Read ``retrieval_source``; legacy JSONB rows default to ``'rerank'``."""
+    value = data.get("retrieval_source")
+    if value is None:
+        return "rerank"
+    if not isinstance(value, str):
+        raise TypeError(f"expected a string for 'retrieval_source', got {value!r}")
+    # `Citation.__post_init__` re-validates the closed vocabulary; the cast only
+    # satisfies the Literal annotation.
+    return cast(RetrievalSource, value)
+
+
 # --------------------------------------------------------------------------- #
 # citations
 # --------------------------------------------------------------------------- #
@@ -63,6 +85,7 @@ def _citation_to_json(citation: Citation) -> dict[str, object]:
         "clause_type": citation.clause_type.value,
         "excerpt": citation.excerpt,
         "relevance_score": citation.relevance_score,
+        "retrieval_source": citation.retrieval_source,
     }
 
 
@@ -73,7 +96,8 @@ def _citation_from_json(data: Mapping[str, object]) -> Citation:
         susep_process=SusepProcess(_require_str(data, "susep_process")),
         clause_type=ClauseType(_require_str(data, "clause_type")),
         excerpt=_require_str(data, "excerpt"),
-        relevance_score=_require_number(data, "relevance_score"),
+        relevance_score=_optional_number(data, "relevance_score"),
+        retrieval_source=_retrieval_source(data),
     )
 
 
