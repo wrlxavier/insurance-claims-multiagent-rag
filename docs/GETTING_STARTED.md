@@ -31,7 +31,7 @@ poll for the result, submit a decision, and read the audit trail.
   `docker-compose`). Docker Desktop includes both.
 - **`git` and GNU `make`**.
 - **[`uv`](https://docs.astral.sh/uv/) and Python 3.12** — required on the host
-  even for the Compose path, because `make fetch-corpus-artifacts` and
+  even for the Compose path, because `make fetch-demo-artifacts` and
   `make build-index` run on the host via `uv run` (including the `embed` uv
   group for `make embed-chunks`), as do the bare-metal dev loop and test suite.
 - An **LLM API key** for direct OpenAI or an OpenAI-compatible gateway (see
@@ -42,7 +42,9 @@ poll for the result, submit a decision, and read the audit trail.
   stack usable on a 16 GB RAM host; see §3 before raising it.
 - **Disk:** the built Docker image is **~9 GB** (mostly PyTorch CUDA wheels,
   even on CPU-only hosts), plus **~1.2 GB** of Hugging Face model weights cached
-  in the `hf_cache` volume and **~10 MB** for the fetched corpus release.
+  in the `hf_cache` volume, **~11.0 MB** for the fetched corpus release
+  (`m1-artifacts-v2`), and **~31.3 MB** download / **~74.6 MB** extracted for
+  the fetched embedding cache (`m3-embedding-cache-v1`).
 
 **Container runtime (bundled in `insurance-claims-assessment:local`)**
 
@@ -65,8 +67,9 @@ and bind-mount path translation is unreliable. Clone the repo *inside* the WSL2
 filesystem, not under `/mnt/c`, or the `./build` bind mount will be slow.
 
 **Only for `make parse` (rebuilding from raw PDFs without
-`make fetch-corpus-artifacts`):** `tesseract-ocr` plus `tesseract-ocr-por` (for
-the two policy PDFs with no text layer), and `LLM_*` credentials in `.env`.
+`make fetch-demo-artifacts` or `make fetch-corpus-artifacts`):** `tesseract-ocr`
+plus `tesseract-ocr-por` (for the two policy PDFs with no text layer), and
+`LLM_*` credentials in `.env`.
 
 ---
 
@@ -193,13 +196,12 @@ From a clean clone, with `.env` filled in:
 #    crash-loop if they start before the index exists.
 docker compose up -d postgres redis
 
-# 2. Get the pre-processed corpus on the host via `uv` (m1-artifacts-v2, ~10 MB;
-#    includes build/parsed_clauses.*, build/chunks.*, and data/cache/clause_trees/,
-#    no .env or Tesseract needed).
-make fetch-corpus-artifacts
+# 2. Download the pre-processed corpus (m1-artifacts-v2, ~11.0 MB) and the
+#    pre-computed embedding cache (m3-embedding-cache-v1, ~31.3 MB compressed /
+#    ~74.6 MB extracted). No OCR, no LLM_* calls, and no ~41-min CPU pass.
+make fetch-demo-artifacts
 
-# 3. Build the searchable index on the host via `uv` against the running Postgres:
-#    skips parse/build-chunks when step 2's artifacts exist -> migrate -> load -> embed.
+# 3. Populate the searchable index from the downloaded caches in a few seconds.
 make build-index
 
 # 4. Build the ~9 GB image, run migrations once, start api + worker.
@@ -207,30 +209,16 @@ docker compose up -d --build
 ```
 
 **About step 2 & step 3.** Both run on the host via `uv` (and Python 3.12).
-Because `m1-artifacts-v2` ships `build/chunks.*`, `build/chunks_manifest.json`,
-and `data/cache/clause_trees/` alongside `build/parsed_clauses.*`,
-`make build-index` skips both `parse` and `build-chunks` — no `LLM_*`
-credentials or Tesseract are needed for the artifact-backed path. (If you
-intentionally update `build/parsed_clauses.jsonl` later, run `make build-chunks`
-explicitly, since `build/chunks.jsonl` is an order-only prerequisite.)
-
-The embedding pass runs a local model (no API cost) but a cold run over the full
-corpus is ~41 minutes of CPU time. To skip it, run `make fetch-embedding-cache`
-(or `make fetch-demo-artifacts`, which does step 2 and the cache in one) *before*
-`make build-index` — with the cache in place the embed step re-fills every
-vector from disk in seconds without loading PyTorch weights. That download
-depends on a published `m3-embedding-cache-v1` release; until the maintainer
-publishes it, the fetch fails with HTTP 404 and `make build-index` falls through
-to the real cold embed ([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode").
-
-On a **4 GB VRAM GPU** (e.g. RTX 3050 Laptop, ~3.7 GiB usable), the default
-`EMBEDDING_BATCH_SIZE=64` can trigger `torch.OutOfMemoryError`. `make embed-chunks`
-clears the CUDA cache and halves the batch size automatically
-(`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`), falling back to CPU if OOM persists at
-`batch_size=1` when `EMBEDDING_DEVICE=auto` (the default). To avoid initial OOM
-retries, try `EMBEDDING_BATCH_SIZE=8` or `16` in `.env` as a starting point
-(not yet benchmarked on the RTX 3050), or force CPU directly with
-`EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`.
+`make fetch-demo-artifacts` fetches both published GitHub Releases in one step:
+`m1-artifacts-v2` (pre-processed `build/parsed_clauses.*`, `build/chunks.*`,
+`build/chunks_manifest.json`, and `data/cache/clause_trees/`) and
+`m3-embedding-cache-v1` (`data/cache/embeddings/cache.jsonl`, **4,385 unique
+vectors**, ~31.3 MB compressed / ~74.6 MB extracted). With both caches in place,
+`make build-index` skips `parse` and `build-chunks` and replays all **4,540
+chunks** into Postgres in **~2.5 s** without loading PyTorch weights or calling
+an LLM (no `LLM_*` credentials or Tesseract needed). If you intentionally
+update `build/parsed_clauses.jsonl` later, run `make build-chunks` explicitly,
+since `build/chunks.jsonl` is an order-only prerequisite.
 
 **About step 4.** `docker compose up -d --build` builds
 `insurance-claims-assessment:local` (~9 GB, mostly PyTorch CUDA wheels even on
@@ -253,6 +241,27 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8000/demo/   # 200 — the de
 while the `chunk` table is empty — that is expected before `make build-index`
 has loaded and embedded the corpus, and it is why the container healthcheck uses
 `/health`, not `/ready`.
+
+### Rebuilding from scratch (optional)
+
+Only needed if you want to skip the published caches and regenerate artifacts
+locally:
+
+- **Regenerate embeddings only:** `make fetch-corpus-artifacts && make build-index`
+  downloads only the pre-processed corpus (`m1-artifacts-v2`) and computes all
+  vectors locally (**~41 min on CPU**, **$0 in API cost**). On a **4 GB VRAM
+  GPU** (e.g. RTX 3050 Laptop, ~3.7 GiB usable), the default
+  `EMBEDDING_BATCH_SIZE=64` can trigger `torch.OutOfMemoryError`.
+  `make embed-chunks` clears the CUDA cache and halves the batch size
+  automatically (`64 -> 32 -> 16 -> 8 -> 4 -> 2 -> 1`), falling back to CPU if
+  OOM persists at `batch_size=1` when `EMBEDDING_DEVICE=auto` (the default). To
+  avoid initial OOM retries, try `EMBEDDING_BATCH_SIZE=8` or `16` in `.env` as a
+  starting point (not yet benchmarked on the RTX 3050), or force CPU directly
+  with `EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`.
+- **Regenerate from raw PDFs:** `make parse` rebuilds the parsed-clause corpus
+  from `data/policies/raw/` (requires `tesseract-ocr`, `tesseract-ocr-por`, and
+  `LLM_*` credentials in `.env`; follow with `make build-index` to chunk, load,
+  and embed).
 
 ---
 
@@ -528,7 +537,7 @@ caches behind it — without spending tokens or time:
 make fetch-corpus-artifacts
 ```
 
-A ~10 MB release asset, no `.env` needed. [`PARSING.md`](PARSING.md) has the
+An ~11.0 MB release asset, no `.env` needed. [`PARSING.md`](PARSING.md) has the
 accuracy numbers this corpus was measured against. A later local `make parse`
 reproduces it byte-identically except for `build/manifest.json`'s `built_at_utc`
 timestamp.
@@ -539,10 +548,10 @@ timestamp.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `api` / `worker` restart continuously right after `up` | The index files are missing. Run `make fetch-corpus-artifacts && make build-index` on the host (or `make build-index` from raw PDFs), then `docker compose up -d`. |
+| `api` / `worker` restart continuously right after `up` | The index files are missing. Run `make fetch-demo-artifacts && make build-index` on the host (or see §4 "Rebuilding from scratch (optional)"), then `docker compose up -d`. |
 | `GET /ready` → 503, `vector_index` error | The `chunk` table has no embedded rows. Finish `make build-index` (the `embed-chunks` stage). |
 | `make embed-chunks` hits `CUDA out of memory` on a 4 GB GPU | Lower `EMBEDDING_BATCH_SIZE` in `.env` (try `8` or `16` as a starting point — not yet benchmarked on the RTX 3050), or force CPU with `EMBEDDING_DEVICE=cpu` or `CUDA_VISIBLE_DEVICES="" make embed-chunks`. Adaptive backoff also halves the batch size automatically down to `1` and falls back to CPU when `EMBEDDING_DEVICE=auto`. |
-| `HTTP 404` downloading `m3-embedding-cache-v1` | The `m3-embedding-cache-v1` release used by `make fetch-embedding-cache` / `make fetch-demo-artifacts` has not been published yet ([`DEPLOYMENT.md`](DEPLOYMENT.md), "Demo mode"). Run `make fetch-corpus-artifacts && make build-index` instead to embed locally. |
+| Network error or unavailable tag downloading `m3-embedding-cache-v1` / `m1-artifacts-v2` | Check network access to GitHub Releases and verify the pinned tag is reachable (`ARTIFACTS_RELEASE_TAG` in `scripts/fetch_embedding_cache.py` and `scripts/fetch_corpus_artifacts.py`), then retry `make fetch-demo-artifacts`. If a tag is unreachable or you are offline, run `make fetch-corpus-artifacts && make build-index` (if only the embedding cache failed) or `make parse` from raw PDFs (requires Tesseract and `LLM_*`) — see §4 "Rebuilding from scratch (optional)". |
 | `FileNotFoundError` under `data/cache/clause_trees/` | An older corpus archive (`m1-artifacts-v1`) did not include clause trees or `build/chunks.*`. Re-run `make fetch-corpus-artifacts` (now pinned to `m1-artifacts-v2`), or run `make build-clause-tree` / `make parse` (requires Tesseract and `LLM_*`) to rebuild from raw PDFs. |
 | Compose `LANGFUSE_*` interpolation error or `langfuse-env-check` fails | Current `compose.yaml` keeps Langfuse optional (`${VAR:-}`) so untraced runs never fail interpolation; update if on an older checkout using `${VAR:?...}`. When running with `--profile tracing`, `langfuse-env-check` fails until all five required keys (`LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`, `LANGFUSE_ENCRYPTION_KEY`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`) are set in `.env` (see §9 and [`OBSERVABILITY.md`](OBSERVABILITY.md)). |
 | Assessments always return `insufficient_information` | If `clarification_exhausted` is `true` and `context_sufficient` is `null`, the narrative omitted facts required by `intake` and hit the non-interactive clarification cap before retrieval ran (§8). Otherwise check `/ready`; if the index is fine, the retrieval pre-filter may be selecting nothing — see [`RETRIEVAL_NODE.md`](RETRIEVAL_NODE.md). |
