@@ -13,19 +13,14 @@ filled from ``CLARIFICATION_FALLBACK_TEMPLATES``. The loop can therefore
 always make progress, which is what lets [M4-03] guarantee termination.
 """
 
-import time
-from collections.abc import Callable
 from typing import Any, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
-from application.use_cases.llm_retry_defaults import (
-    DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-)
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.clarification import (
     CLARIFICATION_FALLBACK_TEMPLATES,
     build_clarification_prompt,
@@ -64,7 +59,7 @@ def clarification(
     by_tag: dict[str, str] = {}
     llm_failed = False
     try:
-        result = _invoke_with_retry(structured, messages)
+        result = invoke_with_retry(structured, messages)
         parsed = cast(ClarificationOutput, result["parsed"])
         raw_message = result.get("raw")
         by_tag = {item.field: item.question for item in parsed.questions}
@@ -105,32 +100,6 @@ def _describe_input(
     elif templated:
         parts.append(f"templated={sorted(templated)}")
     return " ".join(parts)
-
-
-def _invoke_with_retry(
-    chain: Runnable[Any, Any],
-    messages: list[Any],
-    *,
-    max_attempts: int = DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-    delay_seconds: float = DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    """Invoke ``chain``, retrying a transient failure before re-raising.
-
-    Same shape as ``nodes.intake._invoke_with_retry`` (kept module-local per
-    the [M4-01b] node convention). The caller turns the final re-raise into a
-    template fallback -- this node, unlike intake, can proceed without the model.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            return cast(dict[str, object], chain.invoke(messages))
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
-            last_exc = exc
-            if attempt < max_attempts:
-                sleep(delay_seconds)
-    assert last_exc is not None
-    raise last_exc
 
 
 def _token_usage(raw_message: object) -> TokenUsage | None:

@@ -20,20 +20,15 @@ extraction has no sane fallback value, so a malformed response is a rejection,
 not a partial success.
 """
 
-import time
-from collections.abc import Callable
 from typing import Any, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
-from application.use_cases.llm_retry_defaults import (
-    DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-)
 from infrastructure.graph.context import GraphContext
 from infrastructure.graph.errors import SchemaValidationError
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.intake import build_intake_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.schemas import IntakeOutput
@@ -61,7 +56,7 @@ def intake(state: ClaimState, runtime: Runtime[GraphContext]) -> dict[str, objec
         SystemMessage(build_intake_prompt(asked_questions)),
         HumanMessage(wrap_untrusted("claim_narrative", raw_claim_text)),
     ]
-    result = _invoke_with_retry(structured, messages)
+    result = invoke_with_retry(structured, messages)
     if (parsed := cast("IntakeOutput | None", result.get("parsed"))) is None:
         raise SchemaValidationError(
             "intake: structured output did not validate against IntakeOutput "
@@ -115,32 +110,6 @@ def _merge_entities(
         for name in ExtractedEntities.model_fields
     }
     return ExtractedEntities(**merged)
-
-
-def _invoke_with_retry(
-    chain: Runnable[Any, Any],
-    messages: list[Any],
-    *,
-    max_attempts: int = DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-    delay_seconds: float = DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    """Invoke ``chain``, retrying a transient failure before re-raising.
-
-    Mirrors ``scripts.validate_parsing_quality_sample.call_llm_with_retry``:
-    structured extraction has no sane fallback value, so the final failure
-    propagates rather than being swallowed the way clause classification's does.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            return cast(dict[str, object], chain.invoke(messages))
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
-            last_exc = exc
-            if attempt < max_attempts:
-                sleep(delay_seconds)
-    assert last_exc is not None
-    raise last_exc
 
 
 def _token_usage(raw_message: object) -> TokenUsage | None:

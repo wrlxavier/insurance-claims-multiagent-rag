@@ -8,6 +8,8 @@ measurement (``scripts/eval_intake.py`` / ``tests/eval``).
 
 from typing import Any, cast, get_args
 
+import httpx2
+import openai
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage
@@ -20,12 +22,27 @@ from infrastructure.config.settings import LlmSettings
 from infrastructure.evaluation.synthetic_claims_schema import MissingFactType
 from infrastructure.graph.context import GraphContext, RetrievalPort
 from infrastructure.graph.errors import SchemaValidationError
-from infrastructure.graph.nodes.intake import _invoke_with_retry, intake
+from infrastructure.graph.llm_retry import invoke_with_retry
+from infrastructure.graph.nodes.intake import intake
 from infrastructure.graph.prompts.scope_preamble import SCOPE_PREAMBLE
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.schemas import IntakeOutput, MissingInfoTag
 from infrastructure.graph.state import ExtractedEntities
 from infrastructure.rag.retrieved_clause import RetrievedClause
+
+_REQUEST = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+
+def _transient_error() -> openai.APIConnectionError:
+    return openai.APIConnectionError(
+        message="transient provider failure", request=_REQUEST
+    )
+
+
+def _status_error(status: int) -> openai.APIStatusError:
+    return openai.APIStatusError(
+        f"HTTP {status}", response=httpx2.Response(status, request=_REQUEST), body=None
+    )
 
 
 class _FakeRaw:
@@ -38,8 +55,9 @@ class _FakeRaw:
 class FakeChatModel:
     """Stand-in for a ``BaseChatModel`` supporting ``with_structured_output``.
 
-    ``fail_times`` transient failures are raised before the parsed output is
-    returned, to exercise the node's retry path.
+    ``fail_times`` failures are raised before the parsed output is returned, to
+    exercise the node's retry path. Defaults to a transient provider error; pass
+    ``fail_error`` to exercise permanent errors such as HTTP 402/401/403.
     """
 
     def __init__(
@@ -48,10 +66,12 @@ class FakeChatModel:
         *,
         usage_metadata: dict[str, int] | None = None,
         fail_times: int = 0,
+        fail_error: Exception | None = None,
     ) -> None:
         self.parsed = parsed
         self.usage_metadata = usage_metadata
         self.fail_times = fail_times
+        self.fail_error = fail_error
         self.calls = 0
         self.received: list[Any] = []
 
@@ -62,7 +82,7 @@ class FakeChatModel:
             self.calls += 1
             self.received.append(messages)
             if self.calls <= self.fail_times:
-                raise RuntimeError("transient provider failure")
+                raise self.fail_error or _transient_error()
             return {"parsed": self.parsed, "raw": _FakeRaw(self.usage_metadata)}
 
         return RunnableLambda(_invoke)
@@ -223,7 +243,7 @@ def test_intake_retries_a_transient_failure_then_succeeds() -> None:
     model = FakeChatModel(_FULL_OUTPUT, fail_times=1)
     sleeps: list[float] = []
 
-    result = _invoke_with_retry(
+    result = invoke_with_retry(
         model.with_structured_output(IntakeOutput, include_raw=True),
         [],
         sleep=sleeps.append,
@@ -236,11 +256,36 @@ def test_intake_retries_a_transient_failure_then_succeeds() -> None:
 
 @pytest.mark.unit
 def test_intake_reraises_after_exhausting_retries() -> None:
-    def always_fail(_: object) -> dict[str, object]:
-        raise RuntimeError("boom")
+    calls = 0
 
-    with pytest.raises(RuntimeError, match="boom"):
-        _invoke_with_retry(RunnableLambda(always_fail), [], sleep=lambda _s: None)
+    def always_fail(_: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        raise _transient_error()
+
+    with pytest.raises(openai.APIConnectionError):
+        invoke_with_retry(RunnableLambda(always_fail), [], sleep=lambda _s: None)
+
+    assert calls == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status_code", [401, 402, 403])
+def test_intake_aborts_immediately_on_permanent_llm_error(
+    status_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("infrastructure.graph.llm_retry.time.sleep", sleeps.append)
+    model = FakeChatModel(
+        _FULL_OUTPUT, fail_times=99, fail_error=_status_error(status_code)
+    )
+
+    with pytest.raises(openai.APIStatusError) as exc_info:
+        _run(model)
+
+    assert exc_info.value.status_code == status_code
+    assert model.calls == 1
+    assert sleeps == []
 
 
 @pytest.mark.unit
