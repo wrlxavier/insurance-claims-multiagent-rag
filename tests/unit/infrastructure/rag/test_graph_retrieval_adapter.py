@@ -21,6 +21,7 @@ from infrastructure.rag.graph_retrieval_adapter import (
     build_clause_index,
 )
 from infrastructure.rag.retrieval_filter import RetrievalFilter
+from infrastructure.rag.retrieved_clause import RetrievedClause
 
 
 class _FakeHybrid:
@@ -76,6 +77,7 @@ def test_adapter_reranks_and_hydrates() -> None:
 
     assert [h.clause_id for h in hits] == ["b", "c"]
     assert [h.score for h in hits] == [pytest.approx(0.9), pytest.approx(0.5)]
+    assert [h.retrieval_source for h in hits] == ["rerank", "rerank"]
     assert hits[0].excerpt == "excerpt b"
     assert hits[0].document_id == "doc-1"
 
@@ -114,7 +116,7 @@ def test_adapter_drops_candidates_missing_from_the_clause_index() -> None:
 
 
 @pytest.mark.unit
-def test_adapter_injects_a_linked_exclusion_with_zero_score() -> None:
+def test_adapter_injects_a_linked_exclusion_with_null_score_and_source() -> None:
     class _FakeGraph:
         def is_coverage(self, clause_id: str) -> bool:
             return clause_id == "cov"
@@ -129,7 +131,7 @@ def test_adapter_injects_a_linked_exclusion_with_zero_score() -> None:
 
     adapter = GraphRetrievalAdapter(
         _FakeHybrid(["cov", "x"]),
-        _FakeReranker({"cov": 0.8, "x": 0.4}),
+        _FakeReranker({"cov": 0.8, "x": -0.4}),
         {
             **_index("cov", "x"),
             "exc": IndexedClause(
@@ -148,7 +150,38 @@ def test_adapter_injects_a_linked_exclusion_with_zero_score() -> None:
 
     by_id = {h.clause_id: h for h in hits}
     assert "exc" in by_id
-    assert by_id["exc"].score == 0.0
+    assert by_id["exc"].score is None
+    assert by_id["exc"].retrieval_source == "exclusion_co_retrieval"
+    assert by_id["cov"].score == pytest.approx(0.8)
+    assert by_id["cov"].retrieval_source == "rerank"
+
+
+@pytest.mark.unit
+def test_retrieved_clause_rejects_scored_co_retrieved_exclusion() -> None:
+    with pytest.raises(ValueError, match="score=None"):
+        RetrievedClause(
+            clause_id="exc",
+            document_id="doc-1",
+            susep_process="15414.900000/2013-00",
+            clause_type=ClauseType.EXCLUSION,
+            excerpt="excerpt exc",
+            score=0.0,
+            retrieval_source="exclusion_co_retrieval",
+        )
+
+
+@pytest.mark.unit
+def test_retrieved_clause_rejects_unknown_retrieval_source() -> None:
+    with pytest.raises(ValueError, match="retrieval_source"):
+        RetrievedClause(
+            clause_id="c1",
+            document_id="doc-1",
+            susep_process="15414.900000/2013-00",
+            clause_type=ClauseType.COVERAGE,
+            excerpt="excerpt c1",
+            score=0.5,
+            retrieval_source="unknown",  # type: ignore[arg-type]
+        )
 
 
 @pytest.mark.unit

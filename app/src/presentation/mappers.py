@@ -47,6 +47,7 @@ def _citation_schema(citation: Citation) -> CitationSchema:
         clause_type=citation.clause_type.value,
         excerpt=citation.excerpt,
         relevance_score=citation.relevance_score,
+        retrieval_source=citation.retrieval_source,
     )
 
 
@@ -174,6 +175,7 @@ def _citation_from_input(payload: CitationInput) -> Citation:
         clause_type=ClauseType(payload.clause_type),
         excerpt=payload.excerpt,
         relevance_score=payload.relevance_score,
+        retrieval_source=payload.retrieval_source,
     )
 
 

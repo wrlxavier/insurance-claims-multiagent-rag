@@ -135,7 +135,8 @@ loop exhausts before retrieval, `verdict` is `"insufficient_information"`,
   "citations": [ { "clause_id": "...", "document_id": "...",
                    "susep_process": "15414.610650/2024-59",
                    "clause_type": "coverage", "excerpt": "...",
-                   "relevance_score": 0.83 } ],
+                   "relevance_score": 0.83,
+                   "retrieval_source": "rerank" } ],
   "consistency_flags": [ { "check": "...", "severity": "attention",
                            "detail": "...", "source": "deterministic" } ],
   "context_sufficient": true, "clarification_exhausted": false,
@@ -144,6 +145,9 @@ loop exhausts before retrieval, `verdict` is `"insufficient_information"`,
 ```
 
 `status` is one of `pending`, `running`, `awaiting_review`, `decided`, `failed`.
+On each citation, `retrieval_source` is `"rerank"` (cross-encoder scored,
+`relevance_score >= 0.0`) or `"exclusion_co_retrieval"` (structurally injected
+exclusion that never ran through the cross-encoder, `relevance_score: null`).
 
 ### `GET /v1/assessments`
 

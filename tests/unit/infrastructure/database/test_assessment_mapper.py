@@ -108,3 +108,31 @@ def test_settled_record_round_trips_with_a_nested_edited_assessment() -> None:
     assert restored == record
     assert restored.decision is not None
     assert restored.decision.edited_assessment == edited
+
+
+@pytest.mark.unit
+def test_co_retrieved_exclusion_round_trips_with_null_score_and_source() -> None:
+    co_retrieved = make_citation(
+        clause_id="doc:11",
+        relevance_score=None,
+        retrieval_source="exclusion_co_retrieval",
+    )
+    record = make_record(citations=(make_citation(), co_retrieved))
+
+    assessment_row, decision_row = record_to_rows(record)
+
+    assert assessment_row.citations[1]["relevance_score"] is None
+    assert assessment_row.citations[1]["retrieval_source"] == "exclusion_co_retrieval"
+    assert rows_to_record(assessment_row, decision_row) == record
+
+
+@pytest.mark.unit
+def test_legacy_citation_json_without_retrieval_source_defaults_to_rerank() -> None:
+    record = make_record(citations=(make_citation(),))
+    assessment_row, decision_row = record_to_rows(record)
+    assessment_row.citations[0].pop("retrieval_source")
+
+    restored = rows_to_record(assessment_row, decision_row)
+
+    assert restored.citations[0].retrieval_source == "rerank"
+    assert restored.citations[0].relevance_score == pytest.approx(0.83)

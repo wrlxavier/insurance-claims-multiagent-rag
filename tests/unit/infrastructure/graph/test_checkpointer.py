@@ -171,10 +171,19 @@ def _populated_state() -> ClaimState:
         relevance_score=0.87,
         excerpt="A seguradora não cobre corrida em pista.",
     )
+    co_retrieved = Citation(
+        clause_id="doc-1:11",
+        document_id="doc-1",
+        susep_process="15414.900000/2013-00",
+        clause_type=ClauseType.EXCLUSION,
+        relevance_score=None,
+        retrieval_source="exclusion_co_retrieval",
+        excerpt="Prejuízos não indenizáveis.",
+    )
     recommendation = Recommendation(
         recommended_action="Encaminhar para revisão humana.",
         justification="Resumo.",
-        citations=[citation],
+        citations=[citation, co_retrieved],
         consistency_flags=[
             ConsistencySignal(
                 check="amount_implausibly_high",
@@ -200,12 +209,12 @@ def _populated_state() -> ClaimState:
             ClarificationQuestion(field="data_evento_vigencia", question="Quando?")
         ],
         "clarification_exhausted": False,
-        "citations": [citation],
+        "citations": [citation, co_retrieved],
         "context_sufficient": True,
         "compatibility": CompatibilityAssessment(
             verdict=Verdict.INCOMPATIBLE,
             reasoning="A cláusula 1.1 exclui o evento.",
-            citations=[citation],
+            citations=[citation, co_retrieved],
             confidence=0.72,
         ),
         "consistency": ConsistencyReport(signals=[]),

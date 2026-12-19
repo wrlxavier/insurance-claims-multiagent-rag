@@ -155,7 +155,12 @@ def _domain_citation(citation: state.Citation) -> Citation:
         susep_process=SusepProcess.parse(citation.susep_process),
         clause_type=citation.clause_type,
         excerpt=citation.excerpt or _MISSING_EXCERPT,
-        relevance_score=max(citation.relevance_score, 0.0),
+        relevance_score=(
+            max(citation.relevance_score, 0.0)
+            if citation.relevance_score is not None
+            else None
+        ),
+        retrieval_source=citation.retrieval_source,
     )
 
 
@@ -175,5 +180,6 @@ def _state_citation_dict(citation: Citation) -> dict[str, object]:
         "susep_process": citation.susep_process.value,
         "clause_type": citation.clause_type.value,
         "relevance_score": citation.relevance_score,
+        "retrieval_source": citation.retrieval_source,
         "excerpt": citation.excerpt,
     }

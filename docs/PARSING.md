@@ -987,3 +987,50 @@ First-measurement-specific (superseded, kept for the historical record):
   `make escalate-vision-boundaries` is **not** part of that sequence and
   was **not** used for the third measurement's final numbers; it stays
   opt-in and, on this measurement's evidence, off.
+
+## Deferred text cleanup and cache-v2 impact (#162)
+
+Live assessment inspection (issue #162, doc `1`, clause
+`1:condicoes-contratuais-gerais-para-as-coberturas-de-automovel-rcfv-disposicoes-preliminares/10`)
+surfaced two cosmetic text-quality artifacts inside retrieved clause excerpts:
+
+1. **Residual mid-word hyphenation breaks** (`se-\nguro`, `ma-\nterial`,
+   `com-\npartilhamento`, `le-\ngais`).
+   - `app/src/infrastructure/parsing/extraction.py`
+     (`_merge_hyphenated_line_breaks`, called from `_extract_page`) performs a
+     single-step merge per line rather than looping across consecutive
+     hyphenated line wraps, and only walks lines within one page (leaving
+     consecutive hyphenated wraps and cross-page wraps split).
+   - `app/src/infrastructure/parsing/normalization.py` (`should_rejoin`) is
+     likewise single-pair per-page.
+2. **Repeated section headers inside chunk excerpts.**
+   - `app/src/application/use_cases/boilerplate_removal.py` pins
+     `HEADER_FOOTER_FREQUENCY_THRESHOLD = 0.9`, dropping headers that appear on
+     ≥ 90% of the entire PDF while leaving section-local repeated headings
+     intact (and split chunks additionally prepend the clause heading to each
+     chunk's `display_text`).
+
+**Why both are intentionally deferred to a coordinated `cache-v2` release.**
+The M1 corpus artifacts and M3 embedding cache are content-addressed and
+coupled end-to-end:
+
+- Any change to de-hyphenation in `extraction.py` / `normalization.py` or
+  header stripping in `boilerplate_removal.py` changes `ChunkRecord.text`
+  (`embedded_text`) and `display_text` in `build/chunks.jsonl`.
+- `CachingEmbedder` keys `data/cache/embeddings/cache.jsonl` by
+  `sha256(fingerprint · text)`, so any text change **invalidates
+  `m3-embedding-cache-v1`** (and stale Postgres `chunk.embedding` rows are not
+  automatically nulled on upsert — see `docs/EMBEDDINGS.md`).
+- Shipping these cleanups safely requires one coordinated release pass:
+  1. bump `NORMALIZATION_VERSION` (`normalization.py`) and/or
+     `BOILERPLATE_REMOVAL_VERSION` (`boilerplate_removal.py`);
+  2. re-run extraction, boilerplate removal, clause-tree build, corpus build,
+     and chunking (`make parse && make build-chunks`);
+  3. re-embed the changed chunks into Postgres (clearing stale vectors first)
+     and capture the updated `data/cache/embeddings/cache.jsonl`;
+  4. publish the matching corpus artifacts archive (next `m1-artifacts-*`
+     release; note `m1-artifacts-v2` already shipped the `v1`-normalized
+     chunks and clause trees) together with **`m3-embedding-cache-v2`**, and
+     update `scripts/fetch_corpus_artifacts.py` /
+     `scripts/fetch_embedding_cache.py` plus re-verify retrieval benchmarks
+     against `golden-set-v1`.

@@ -15,7 +15,8 @@ Code:
   [M4-10] amendment below replaced the original conjunction of the two;
   `None` when neither is known).
 - `app/src/infrastructure/rag/retrieved_clause.py` — `RetrievedClause`, the
-  port's return type (clause id + provenance + reranker score).
+  port's return type (clause id + provenance + reranker score or `None` for
+  co-retrieved exclusions + `retrieval_source`).
 - `app/src/infrastructure/rag/graph_retrieval_adapter.py` —
   `GraphRetrievalAdapter`, the concrete `RetrievalPort`: hybrid RRF →
   cross-encoder rerank → optional exclusion co-retrieval → hydrate from the
@@ -165,7 +166,9 @@ retrieval-transparency check. The reasoning and the before/after are in
 ## What this means downstream
 
 - [M4-05] (compatibility assessment) receives up to 10 `Citation`s with real
-  excerpts (`display_text`) and reranker relevance scores, and a
+  excerpts (`display_text`), `retrieval_source` (`"rerank"` or
+  `"exclusion_co_retrieval"`), and reranker relevance scores (`None` for
+  co-retrieved exclusions that never ran through the cross-encoder), plus a
   `context_sufficient` flag it must honour — a `False` there means the
   assessment node should not be reached with a confident verdict.
 - [M4-07] made the sufficient-context path a fixed parallel fan-out to the

@@ -81,15 +81,19 @@ def retrieval(state: ClaimState, runtime: Runtime[GraphContext]) -> dict[str, ob
                 document_id=hit.document_id,
                 susep_process=hit.susep_process,
                 clause_type=hit.clause_type,
-                relevance_score=max(hit.score, 0.0),
+                relevance_score=(
+                    max(hit.score, 0.0) if hit.score is not None else None
+                ),
+                retrieval_source=hit.retrieval_source,
                 excerpt=hit.excerpt,
             )
             for hit in hits
         ]
 
+        reranked_scores = tuple(hit.score for hit in hits if hit.score is not None)
         signals = GateSignals(
-            top_score=hits[0].score if hits else 0.0,
-            reranked_scores=tuple(hit.score for hit in hits),
+            top_score=reranked_scores[0] if reranked_scores else 0.0,
+            reranked_scores=reranked_scores,
             retrieved_clause_ids=tuple(hit.clause_id for hit in hits),
             retrieved_clause_types=tuple(hit.clause_type for hit in hits),
             k_requested=RETRIEVAL_K,
@@ -110,6 +114,7 @@ def retrieval(state: ClaimState, runtime: Runtime[GraphContext]) -> dict[str, ob
                         "susep_process": hit.susep_process,
                         "clause_type": hit.clause_type.value,
                         "score": hit.score,
+                        "retrieval_source": hit.retrieval_source,
                     }
                     for rank, hit in enumerate(hits, start=1)
                 ],

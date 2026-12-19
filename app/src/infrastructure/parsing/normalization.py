@@ -8,6 +8,14 @@ stage.
 
 ``NORMALIZATION_VERSION`` feeds the extraction cache key: bump it whenever
 any function here changes behavior, so stale cached output is invalidated.
+
+Cache-versioning impact (#162): changing de-hyphenation or normalization
+alters ``ChunkRecord.text`` in ``build/chunks.jsonl``, which changes
+``CachingEmbedder``'s ``sha256(fingerprint · text)`` keys, invalidates
+``m3-embedding-cache-v1``, and requires bumping ``NORMALIZATION_VERSION``
+plus rebuilding and publishing coordinated corpus and embedding cache
+releases (e.g. next ``m1-artifacts-*`` + ``m3-embedding-cache-v2``). See
+``docs/PARSING.md`` and ``docs/EMBEDDINGS.md``.
 """
 
 import re
