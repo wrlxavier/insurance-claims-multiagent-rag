@@ -8,6 +8,8 @@ accuracy against the synthetic claims is a separate ``eval``-marked measurement
 
 from typing import Any, cast, get_args
 
+import httpx2
+import openai
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage
@@ -18,7 +20,8 @@ from langgraph.runtime import Runtime
 from infrastructure.config.enums import LlmProvider
 from infrastructure.config.settings import LlmSettings
 from infrastructure.graph.context import GraphContext, RetrievalPort
-from infrastructure.graph.nodes.consistency import _invoke_with_retry, consistency
+from infrastructure.graph.llm_retry import invoke_with_retry
+from infrastructure.graph.nodes.consistency import consistency
 from infrastructure.graph.prompts.scope_preamble import SCOPE_PREAMBLE
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.schemas import (
@@ -33,10 +36,29 @@ from infrastructure.graph.state import (
 )
 from infrastructure.rag.retrieved_clause import RetrievedClause
 
+_REQUEST = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+
+def _transient_error() -> openai.APIConnectionError:
+    return openai.APIConnectionError(
+        message="transient provider failure", request=_REQUEST
+    )
+
+
+def _status_error(status: int) -> openai.APIStatusError:
+    return openai.APIStatusError(
+        f"HTTP {status}", response=httpx2.Response(status, request=_REQUEST), body=None
+    )
+
 
 class _FakeRaw:
-    def __init__(self, usage_metadata: dict[str, int] | None) -> None:
+    def __init__(
+        self,
+        usage_metadata: dict[str, int] | None,
+        response_metadata: dict[str, object] | None = None,
+    ) -> None:
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
 
 
 class FakeChatModel:
@@ -47,11 +69,15 @@ class FakeChatModel:
         responses: ConsistencyOutput | list[ConsistencyOutput],
         *,
         usage_metadata: dict[str, int] | None = None,
+        response_metadata: dict[str, object] | None = None,
         fail_times: int = 0,
+        fail_error: Exception | None = None,
     ) -> None:
         self._responses = responses if isinstance(responses, list) else [responses]
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.fail_times = fail_times
+        self.fail_error = fail_error
         self.calls = 0
         self.received: list[Any] = []
 
@@ -62,11 +88,11 @@ class FakeChatModel:
             self.calls += 1
             self.received.append(messages)
             if self.calls <= self.fail_times:
-                raise RuntimeError("transient provider failure")
+                raise self.fail_error or _transient_error()
             index = min(self.calls - self.fail_times - 1, len(self._responses) - 1)
             return {
                 "parsed": self._responses[index],
-                "raw": _FakeRaw(self.usage_metadata),
+                "raw": _FakeRaw(self.usage_metadata, self.response_metadata),
             }
 
         return RunnableLambda(_invoke)
@@ -164,12 +190,18 @@ def test_a_coherent_claim_yields_an_empty_report_and_no_verdict() -> None:
 
 
 @pytest.mark.unit
-def test_deterministic_signals_survive_an_llm_failure() -> None:
+def test_deterministic_signals_survive_an_llm_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("infrastructure.graph.llm_retry.time.sleep", sleeps.append)
     entities = ExtractedEntities(estimated_amount=-5.0)
     model = FakeChatModel(_coherent(), fail_times=99)
 
     out = _run(model, entities=entities)
 
+    assert model.calls == 3
+    assert sleeps == [5.0, 5.0]
     report = cast(ConsistencyReport, out["consistency"])
     assert [s.check for s in report.signals] == ["amount_non_positive"]
     trail = cast(list[Any], out["audit_trail"])
@@ -177,6 +209,26 @@ def test_deterministic_signals_survive_an_llm_failure() -> None:
     assert semantic.action == "semantic_judgement"
     assert semantic.model is None
     assert "llm_failed=True" in semantic.node_input
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status_code", [401, 402, 403])
+def test_consistency_aborts_retries_immediately_on_permanent_llm_error(
+    status_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("infrastructure.graph.llm_retry.time.sleep", sleeps.append)
+    entities = ExtractedEntities(estimated_amount=-5.0)
+    model = FakeChatModel(
+        _coherent(), fail_times=99, fail_error=_status_error(status_code)
+    )
+
+    out = _run(model, entities=entities)
+
+    assert model.calls == 1
+    assert sleeps == []
+    report = cast(ConsistencyReport, out["consistency"])
+    assert [s.check for s in report.signals] == ["amount_non_positive"]
 
 
 # --- audit trail --------------------------------------------------------
@@ -191,6 +243,7 @@ def test_records_two_audit_events_one_per_leg() -> None:
             "output_tokens": 40,
             "total_tokens": 340,
         },
+        response_metadata={"model_name": "fake-fast-model-2026-01"},
     )
     out = _run(model, entities=ExtractedEntities(estimated_amount=-1.0))
 
@@ -201,13 +254,16 @@ def test_records_two_audit_events_one_per_leg() -> None:
     ]
     deterministic, semantic = trail
     assert deterministic.model is None
+    assert deterministic.model_version is None
     assert deterministic.token_usage is None
     assert deterministic.confidence is None
     assert "amount=1" in deterministic.node_input
     assert semantic.model == "fake-fast-model"
+    assert semantic.model_version == "fake-fast-model-2026-01"
     assert semantic.token_usage is not None
     assert semantic.token_usage.total_tokens == 340
     assert semantic.confidence is None
+    assert deterministic.timestamp <= semantic.timestamp
 
 
 @pytest.mark.unit
@@ -244,7 +300,7 @@ def test_transient_failure_is_retried_then_succeeds() -> None:
     model = FakeChatModel(_coherent(), fail_times=1)
     sleeps: list[float] = []
 
-    result = _invoke_with_retry(
+    result = invoke_with_retry(
         model.with_structured_output(ConsistencyOutput, include_raw=True),
         [],
         sleep=sleeps.append,
@@ -257,11 +313,17 @@ def test_transient_failure_is_retried_then_succeeds() -> None:
 
 @pytest.mark.unit
 def test_transient_failure_propagates_after_exhausting_retries() -> None:
-    def always_fail(_: object) -> dict[str, object]:
-        raise RuntimeError("boom")
+    calls = 0
 
-    with pytest.raises(RuntimeError, match="boom"):
-        _invoke_with_retry(RunnableLambda(always_fail), [], sleep=lambda _s: None)
+    def always_fail(_: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        raise _transient_error()
+
+    with pytest.raises(openai.APIConnectionError):
+        invoke_with_retry(RunnableLambda(always_fail), [], sleep=lambda _s: None)
+
+    assert calls == 3
 
 
 # --- graph wiring + vocabulary guards ---------------------------------

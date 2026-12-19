@@ -81,6 +81,13 @@ class CachingEmbedder:
                 f.write(json.dumps({"key": key, "vector": vector}) + "\n")
             f.flush()
 
+    def fallback_to_cpu(self) -> bool:
+        """Delegate CPU fallback to ``inner`` if it supports the hook."""
+        fallback = getattr(self._inner, "fallback_to_cpu", None)
+        if callable(fallback):
+            return bool(fallback())
+        return False
+
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         """Return one vector per text, embedding only those not already cached."""
         keys = [self._key(text) for text in texts]
@@ -88,9 +95,6 @@ class CachingEmbedder:
             resolved = {key: self._cache[key] for key in keys if key in self._cache}
 
         cached_keys = set(resolved)
-        self.hits += sum(1 for key in keys if key in cached_keys)
-        self.misses += sum(1 for key in keys if key not in cached_keys)
-
         pending: dict[str, str] = {}  # key -> text, duplicates collapsed
         for text, key in zip(texts, keys, strict=True):
             if key not in resolved and key not in pending:
@@ -103,4 +107,8 @@ class CachingEmbedder:
                 self._persist(fresh)
             resolved.update(fresh)
 
+        # Increment only after ``self._inner.embed`` succeeds so retries or
+        # CUDA OOM batch-size backoff never double-count hits/misses.
+        self.hits += sum(1 for key in keys if key in cached_keys)
+        self.misses += sum(1 for key in keys if key not in cached_keys)
         return [resolved[key] for key in keys]

@@ -46,20 +46,22 @@ _META: dict[str, Any] = {
 }
 
 
-def _settings() -> LlmSettings:
-    return LlmSettings(
-        LLM_PROVIDER=LlmProvider.OPENAI,
-        LLM_API_KEY="k",
-        LLM_MODEL_FAST="fast-m",
-        LLM_MODEL_REASONING="reasoning-m",
-        EMBEDDING_MODEL="e",
-        RERANKER_MODEL="r",
-        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.1,
-        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.2,
-        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=1.0,
-        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=4.0,
-        _env_file=None,
-    )
+def _settings(**overrides: Any) -> LlmSettings:
+    fields: dict[str, Any] = {
+        "LLM_PROVIDER": LlmProvider.OPENAI,
+        "LLM_API_KEY": "k",
+        "LLM_MODEL_FAST": "fast-m",
+        "LLM_MODEL_REASONING": "reasoning-m",
+        "EMBEDDING_MODEL": "e",
+        "RERANKER_MODEL": "r",
+        "LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD": 0.1,
+        "LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD": 0.2,
+        "LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD": 1.0,
+        "LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD": 4.0,
+        "_env_file": None,
+    }
+    fields.update(overrides)
+    return LlmSettings(**fields)
 
 
 def _log_record(message: str, **extra: Any) -> logging.LogRecord:
@@ -352,3 +354,156 @@ def test_snapshot_payload_has_provenance_and_no_per_claim_rows() -> None:
     assert payload["provenance"]["generated_by"] == "scripts/eval_performance.py"
     assert "rows" not in payload
     assert "per_node_latency_ms" in payload
+    assert "warnings" not in payload
+
+
+# --- zero-pricing warnings ---------------------------------------------- #
+
+
+def test_summarise_no_warning_when_prices_are_nonzero() -> None:
+    result = _summarise([_row()], [], settings=_settings(), meta=_META)
+    assert result.warnings == []
+    assert "warnings" not in result.to_json()
+    assert "> **WARNING:**" not in render_markdown(result)
+
+
+def test_summarise_warns_when_tokens_consumed_at_zero_pricing() -> None:
+    zero_settings = _settings(
+        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+    )
+    result = _summarise([_row()], [], settings=zero_settings, meta=_META)
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert "$0.00" in warning
+    assert "billing APIs" in warning
+    for key in (
+        "LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD",
+        "LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD",
+        "LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD",
+        "LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD",
+    ):
+        assert key in warning
+    assert result.to_json()["warnings"] == [warning]
+    assert f"> **WARNING:** {warning}" in render_markdown(result)
+
+
+def test_summarise_warns_only_for_zero_priced_keys_with_tokens() -> None:
+    partial_settings = _settings(
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+    )
+    result = _summarise([_row()], [], settings=partial_settings, meta=_META)
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert "LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD" in warning
+    assert "LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD" in warning
+    assert "LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD" not in warning
+    assert "LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD" not in warning
+    assert "understates real spend" in warning
+
+
+def test_summarise_warns_only_for_tiers_that_actually_ran() -> None:
+    fast_only = _row(calls=(_LlmCall("intake", "fast-m", 1000, 100, 0, 0),))
+    zero_settings = _settings(
+        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+    )
+    result = _summarise([fast_only], [], settings=zero_settings, meta=_META)
+    assert len(result.warnings) == 1
+    warning = result.warnings[0]
+    assert "LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD" in warning
+    assert "LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD" in warning
+    assert "LLM_REASONING_" not in warning
+
+
+def test_summarise_no_warning_when_total_tokens_is_zero() -> None:
+    zero_settings = _settings(
+        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+    )
+    empty_row = _row(calls=(), audit_tokens_by_node={})
+    result = _summarise([empty_row], [], settings=zero_settings, meta=_META)
+    assert result.warnings == []
+
+
+def test_summarise_same_model_id_follows_reasoning_rate_precedence() -> None:
+    # Matches token_cost.per_token_rates: when both settings name one model id,
+    # the reasoning price wins.
+    shared_priced = _settings(
+        LLM_MODEL_FAST="shared-m",
+        LLM_MODEL_REASONING="shared-m",
+        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=1.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=4.0,
+    )
+    row_shared = _row(calls=(_LlmCall("intake", "shared-m", 1000, 100, 0, 0),))
+    assert (
+        _summarise([row_shared], [], settings=shared_priced, meta=_META).warnings == []
+    )
+
+    shared_zero = _settings(
+        LLM_MODEL_FAST="shared-m",
+        LLM_MODEL_REASONING="shared-m",
+        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.1,
+        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.2,
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+    )
+    result = _summarise([row_shared], [], settings=shared_zero, meta=_META)
+    assert len(result.warnings) == 1
+    assert "LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD" in result.warnings[0]
+    assert "LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD" in result.warnings[0]
+    assert "LLM_FAST_" not in result.warnings[0]
+
+
+def test_run_performance_eval_emits_zero_pricing_warning_to_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from types import SimpleNamespace
+
+    import scripts.eval_performance as ep
+
+    zero_settings = _settings(
+        LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD=0.0,
+        LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD=0.0,
+    )
+    fake_claim = SimpleNamespace(claim_id="c1", document_id="d1")
+    fake_engine = SimpleNamespace(dispose=lambda: None)
+
+    monkeypatch.setattr(ep, "get_llm_settings", lambda: zero_settings)
+    monkeypatch.setattr(ep, "build_chat_model", lambda *a, **kw: object())
+    monkeypatch.setattr(ep, "load_document_metadata", lambda _path: {"d1": {}})
+    monkeypatch.setattr(ep, "load_claims", lambda: [("compatible", fake_claim)])
+    monkeypatch.setattr(ep, "load_retriever_components", lambda: object())
+    monkeypatch.setattr(ep, "create_engine_from_settings", lambda: fake_engine)
+    monkeypatch.setattr(ep, "create_session_factory", lambda engine: object())
+    monkeypatch.setattr(ep, "build_claim_text", lambda *a, **kw: "claim text")
+    monkeypatch.setattr(
+        ep,
+        "_run_graph_measured",
+        lambda *a, **kw: (
+            {"recommendation": object(), "audit_trail": []},
+            True,
+            _LatencySegments(1.0, 0.1),
+            [_LlmCall("intake", "fast-m", 500, 100, 0, 0)],
+        ),
+    )
+
+    result = ep.run_performance_eval(limit=1)
+    captured = capsys.readouterr()
+
+    assert len(result.warnings) == 1
+    assert "WARNING:" in captured.err
+    assert "$0.00" in captured.err
+    assert "LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD" in captured.err

@@ -60,3 +60,12 @@ def test_a_naive_timestamp_from_the_row_fails_loudly() -> None:
     row.submitted_at = datetime(2026, 9, 4, 12, 0)  # naive
     with pytest.raises(ValueError, match="timezone-aware"):
         row_to_job(row)
+
+
+@pytest.mark.unit
+def test_round_trips_idempotency_fields() -> None:
+    job = _job(idempotency_key="key-123", request_hash="a" * 64)
+    restored = row_to_job(job_to_row(job))
+    assert restored == job
+    assert restored.idempotency_key == "key-123"
+    assert restored.request_hash == "a" * 64

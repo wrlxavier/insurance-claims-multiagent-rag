@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Package the LLM-cost-bearing corpus artifacts for a GitHub Release.
 
-Maintainer-only. Bundles the four paths `scripts/fetch_corpus_artifacts.py`
-knows how to unpack -- `build/`, the two LLM-classification/boundary-
-escalation caches, and the validation judgment JSONs -- into a single
-tarball plus a SHA-256 checksum file under `dist/` (already gitignored,
-Python packaging boilerplate), ready to attach to a GitHub Release.
+Maintainer-only. Bundles the five paths `scripts/fetch_corpus_artifacts.py`
+knows how to unpack -- `build/` (including `chunks.*` and
+`chunks_manifest.json`), `data/cache/clause_trees/` (the 30 `.parquet` clause
+trees so `make build-chunks` works without Tesseract), the two
+LLM-classification/boundary-escalation caches, and the validation judgment
+JSONs -- into a single tarball plus a SHA-256 checksum file under `dist/`
+(already gitignored, Python packaging boilerplate), ready to attach to a
+GitHub Release.
 
 After running this:
 
@@ -32,6 +35,7 @@ CHECKSUM_PATH = OUTPUT_DIR / "corpus-artifacts.sha256"
 # script packs, the other must unpack.
 SOURCE_PATHS = (
     Path("build"),
+    Path("data/cache/clause_trees"),
     Path("data/cache/llm_classification/cache.jsonl"),
     Path("data/cache/boundary_escalation/cache.jsonl"),
     Path("eval/temp/sample_validations"),
@@ -45,7 +49,7 @@ def build_archive(source_paths: tuple[Path, ...], archive_path: Path) -> None:
         joined_missing = ", ".join(str(path) for path in missing)
         raise FileNotFoundError(
             f"Missing source path(s): {joined_missing}. Run `make parse`, "
-            "`make escalate-vision-boundaries` and "
+            "`make build-chunks`, `make escalate-vision-boundaries` and "
             "`make validate-parsing-quality-sample` first."
         )
     archive_path.parent.mkdir(parents=True, exist_ok=True)

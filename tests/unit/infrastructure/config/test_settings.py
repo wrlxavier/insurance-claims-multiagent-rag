@@ -10,6 +10,7 @@ from infrastructure.config.settings import (
     ObservabilitySettings,
     QueueSettings,
 )
+from infrastructure.rag.embedding_config import config_fingerprint
 from infrastructure.rag.embedding_pipeline import EMBEDDING_BATCH_SIZE
 
 SECRET_VALUE = "super-secret-value"
@@ -165,6 +166,18 @@ def test_langfuse_secret_key_is_redacted_from_repr_and_str() -> None:
 
 
 @pytest.mark.unit
+def test_tracing_defaults_to_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TRACING_ENABLED", raising=False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+
+    settings = ObservabilitySettings(_env_file=None)
+
+    assert settings.tracing_enabled is False
+    assert settings.tracing_active is False
+
+
+@pytest.mark.unit
 def test_sqlalchemy_database_url_still_encodes_the_real_password() -> None:
     settings = DatabaseSettings(
         DATABASE_HOST="localhost",
@@ -193,6 +206,36 @@ def test_embedding_batch_size_reads_the_env_var(
     monkeypatch.setenv("EMBEDDING_BATCH_SIZE", "16")
 
     assert EmbeddingSettings(_env_file=None).embedding_batch_size == 16
+
+
+@pytest.mark.unit
+def test_embedding_device_defaults_to_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("EMBEDDING_DEVICE", raising=False)
+
+    assert EmbeddingSettings(_env_file=None).embedding_device == "auto"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("device", ["auto", "cpu", "cuda"])
+def test_embedding_device_reads_valid_values_without_moving_fingerprint(
+    monkeypatch: pytest.MonkeyPatch, device: str
+) -> None:
+    baseline = config_fingerprint()
+    monkeypatch.setenv("EMBEDDING_DEVICE", device)
+
+    assert EmbeddingSettings(_env_file=None).embedding_device == device
+    # Per [M1-09], device choice does not affect vector values or cache keys.
+    assert config_fingerprint() == baseline
+
+
+@pytest.mark.unit
+def test_embedding_device_rejects_unknown_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("EMBEDDING_DEVICE", "tpu")
+
+    with pytest.raises(ValueError):
+        EmbeddingSettings(_env_file=None)
 
 
 @pytest.mark.unit

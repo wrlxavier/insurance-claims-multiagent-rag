@@ -10,6 +10,8 @@ never carries a confident recommendation. End-to-end accuracy is a separate
 
 from typing import Any, cast
 
+import httpx2
+import openai
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage
@@ -22,10 +24,10 @@ from domain.verdict import Verdict
 from infrastructure.config.enums import LlmProvider
 from infrastructure.config.settings import LlmSettings
 from infrastructure.graph.context import GraphContext, RetrievalPort
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.nodes.recommendation import (
     _ATTENTION_FLAG_CONFIDENCE_CEILING,
     _INSUFFICIENT_CONFIDENCE_CEILING,
-    _invoke_with_retry,
     recommendation,
 )
 from infrastructure.graph.prompts.recommendation import build_recommendation_prompt
@@ -42,10 +44,29 @@ from infrastructure.graph.state import (
 )
 from infrastructure.rag.retrieved_clause import RetrievedClause
 
+_REQUEST = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+
+
+def _transient_error() -> openai.APIConnectionError:
+    return openai.APIConnectionError(
+        message="transient provider failure", request=_REQUEST
+    )
+
+
+def _status_error(status: int) -> openai.APIStatusError:
+    return openai.APIStatusError(
+        f"HTTP {status}", response=httpx2.Response(status, request=_REQUEST), body=None
+    )
+
 
 class _FakeRaw:
-    def __init__(self, usage_metadata: dict[str, int] | None) -> None:
+    def __init__(
+        self,
+        usage_metadata: dict[str, int] | None,
+        response_metadata: dict[str, object] | None = None,
+    ) -> None:
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
 
 
 class FakeChatModel:
@@ -56,11 +77,15 @@ class FakeChatModel:
         responses: RecommendationOutput | list[RecommendationOutput],
         *,
         usage_metadata: dict[str, int] | None = None,
+        response_metadata: dict[str, object] | None = None,
         fail_times: int = 0,
+        fail_error: Exception | None = None,
     ) -> None:
         self._responses = responses if isinstance(responses, list) else [responses]
         self.usage_metadata = usage_metadata
+        self.response_metadata = response_metadata
         self.fail_times = fail_times
+        self.fail_error = fail_error
         self.calls = 0
         self.received: list[Any] = []
 
@@ -71,11 +96,11 @@ class FakeChatModel:
             self.calls += 1
             self.received.append(messages)
             if self.calls <= self.fail_times:
-                raise RuntimeError("transient provider failure")
+                raise self.fail_error or _transient_error()
             index = min(self.calls - self.fail_times - 1, len(self._responses) - 1)
             return {
                 "parsed": self._responses[index],
-                "raw": _FakeRaw(self.usage_metadata),
+                "raw": _FakeRaw(self.usage_metadata, self.response_metadata),
             }
 
         return RunnableLambda(_invoke)
@@ -188,6 +213,7 @@ def test_consolidates_a_compatible_assessment() -> None:
     model = FakeChatModel(
         _draft("O evento é compatível; sustentado por doc-1:1.1."),
         usage_metadata={"input_tokens": 200, "output_tokens": 30, "total_tokens": 230},
+        response_metadata={"model_name": "fake-fast-model-2026-01"},
     )
     out = _run(
         model,
@@ -206,6 +232,7 @@ def test_consolidates_a_compatible_assessment() -> None:
     assert len(trail) == 1
     assert (trail[0].node, trail[0].action) == ("recommendation", "consolidate")
     assert trail[0].model == "fake-fast-model"
+    assert trail[0].model_version == "fake-fast-model-2026-01"
     assert trail[0].token_usage is not None
     assert trail[0].token_usage.total_tokens == 230
     assert trail[0].confidence == 0.8
@@ -367,7 +394,11 @@ def test_info_severity_flags_do_not_cap_confidence() -> None:
 
 
 @pytest.mark.unit
-def test_degrades_to_a_deterministic_justification_when_the_model_fails() -> None:
+def test_degrades_to_a_deterministic_justification_when_the_model_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("infrastructure.graph.llm_retry.time.sleep", sleeps.append)
     model = FakeChatModel(_draft(), fail_times=99)
     out = _run(
         model,
@@ -378,6 +409,8 @@ def test_degrades_to_a_deterministic_justification_when_the_model_fails() -> Non
         ),
         consistency=ConsistencyReport(signals=[_signal()]),
     )
+    assert model.calls == 3
+    assert sleeps == [5.0, 5.0]
     rec = cast(Recommendation, out["recommendation"])
     assert rec.justification  # non-empty
     assert "doc-1:1.1" in rec.justification
@@ -385,6 +418,27 @@ def test_degrades_to_a_deterministic_justification_when_the_model_fails() -> Non
     trail = cast(list[Any], out["audit_trail"])
     assert trail[0].model is None
     assert "llm_failed=True" in trail[0].node_input
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("status_code", [401, 402, 403])
+def test_recommendation_aborts_retries_immediately_on_permanent_llm_error(
+    status_code: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("infrastructure.graph.llm_retry.time.sleep", sleeps.append)
+    model = FakeChatModel(
+        _draft(), fail_times=99, fail_error=_status_error(status_code)
+    )
+    out = _run(
+        model,
+        compatibility=_assessment(verdict=Verdict.COMPATIBLE),
+        consistency=ConsistencyReport(signals=[]),
+    )
+    assert model.calls == 1
+    assert sleeps == []
+    rec = cast(Recommendation, out["recommendation"])
+    assert "Cláusulas consideradas: doc-1:1.1." in rec.justification
 
 
 @pytest.mark.unit
@@ -404,7 +458,7 @@ def test_transient_failure_is_retried_then_succeeds() -> None:
     model = FakeChatModel(_draft(), fail_times=1)
     sleeps: list[float] = []
 
-    result = _invoke_with_retry(
+    result = invoke_with_retry(
         model.with_structured_output(RecommendationOutput, include_raw=True),
         [],
         sleep=sleeps.append,
@@ -416,7 +470,11 @@ def test_transient_failure_is_retried_then_succeeds() -> None:
 
 
 @pytest.mark.unit
-def test_one_transient_failure_still_yields_the_model_justification() -> None:
+def test_one_transient_failure_still_yields_the_model_justification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr("infrastructure.graph.llm_retry.time.sleep", sleeps.append)
     model = FakeChatModel(_draft("Do modelo, após uma tentativa."), fail_times=1)
     out = _run(
         model,
@@ -425,6 +483,7 @@ def test_one_transient_failure_still_yields_the_model_justification() -> None:
     )
     rec = cast(Recommendation, out["recommendation"])
     assert model.calls == 2
+    assert sleeps == [5.0]
     assert rec.justification == "Do modelo, após uma tentativa."
     assert cast(list[Any], out["audit_trail"])[0].model == "fake-fast-model"
 

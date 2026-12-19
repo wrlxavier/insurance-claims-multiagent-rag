@@ -30,6 +30,7 @@ from typing import Annotated, Literal, NamedTuple, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from domain.citation import RetrievalSource
 from domain.clause_classification import ClauseType
 from domain.verdict import Verdict
 
@@ -45,9 +46,10 @@ class Citation(BaseModel):
     ``excerpt`` is a quoted span of the clause as a human reads it -- the
     chunk ``display_text`` ([infrastructure.rag.chunk_schema]), never the
     breadcrumb-prefixed string the embedding model saw. ``relevance_score``
-    is the ranker's score for this clause against the query; the retrieval
-    node ([M4-04]) supplies it (the retrieval interface itself returns only
-    clause ids).
+    is the cross-encoder reranker's score for this clause against the query
+    (clamped to ``>= 0.0``), or ``None`` when the clause was structurally
+    injected by exclusion co-retrieval without passing through the
+    cross-encoder (``retrieval_source == "exclusion_co_retrieval"``).
     """
 
     model_config = ConfigDict(frozen=True)
@@ -56,8 +58,20 @@ class Citation(BaseModel):
     document_id: _NonEmptyStr
     susep_process: _NonEmptyStr
     clause_type: ClauseType
-    relevance_score: float = Field(ge=0.0)
+    relevance_score: float | None = Field(default=None, ge=0.0)
+    retrieval_source: RetrievalSource = "rerank"
     excerpt: str
+
+    @model_validator(mode="after")
+    def _check_co_retrieved_has_no_score(self) -> "Citation":
+        if (
+            self.retrieval_source == "exclusion_co_retrieval"
+            and self.relevance_score is not None
+        ):
+            raise ValueError(
+                "exclusion_co_retrieval citations must have relevance_score=None"
+            )
+        return self
 
 
 class TokenUsage(BaseModel):
@@ -73,11 +87,16 @@ class TokenUsage(BaseModel):
 class AuditEvent(BaseModel):
     """One entry in the append-only audit trail.
 
-    A deterministic node ([M4-06]'s Python checks) leaves ``model``,
-    ``model_version``, ``token_usage`` and ``confidence`` as ``None`` -- the
-    absence is itself the record that no model was consulted. ``node_input``
-    is a compact string the node chooses to record (the query it built, the
-    fields it read), not a dump of the whole state.
+    ``model`` is the configured model identifier requested via ``LlmSettings``;
+    ``model_version`` is the provider-reported resolved model identifier or
+    fingerprint extracted from ``response_metadata`` (``None`` when the
+    provider omits it or no model was called). A deterministic node ([M4-06]'s
+    Python checks, ``retrieval``, ``clarification_exhausted``, or a disabled
+    ``injection_scan``) leaves ``model``, ``model_version``, ``token_usage``
+    and ``confidence`` as ``None`` -- the absence is itself the record that no
+    model was consulted. ``node_input`` is a compact string the node chooses to
+    record (the query it built, the fields it read), not a dump of the whole
+    state.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -235,17 +254,19 @@ class HumanDecision(BaseModel):
 def append_audit_events(
     left: Sequence[AuditEvent], right: Sequence[AuditEvent]
 ) -> list[AuditEvent]:
-    """Fan-in reducer for ``audit_trail``: concatenate, accumulated first.
+    """Fan-in reducer for ``audit_trail``: merge in chronological order.
 
     ``audit_trail`` is the one channel written by every node and -- in
-    [M4-07]'s topology -- by the two assessment nodes in the same superstep.
-    Without a reducer LangGraph raises ``InvalidUpdateError`` on that
-    concurrent write; with this one both branches' events survive, in a
-    deterministic order (the existing trail, then this superstep's
-    additions). No dedup: a repeated event is a real signal (e.g. [M4-09]
-    re-running a node after an interrupt), not noise to hide.
+    [M4-07]'s topology -- by the parallel assessment branches in the same
+    superstep. Without a reducer LangGraph raises ``InvalidUpdateError`` on
+    that concurrent write. Sorting stably by ``timestamp`` keeps parallel
+    branch events in actual completion order (so ``sequence`` assigned downstream
+    is monotonically non-decreasing in time) while preserving prior causal order
+    and LangGraph's deterministic branch merge order on equal timestamps. No
+    dedup: a repeated event is a real signal (e.g. [M4-09] re-running a node
+    after an interrupt), not noise to hide.
     """
-    return [*left, *right]
+    return sorted([*left, *right], key=lambda event: event.timestamp)
 
 
 class _ClaimStateIn(TypedDict):

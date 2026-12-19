@@ -121,6 +121,8 @@ const ACTION_LABEL = {
   deterministic_checks: "verificações determinísticas",
   semantic_judgement: "julgamento semântico",
   flagged: "trecho sinalizado",
+  scan_clean: "varredura limpa",
+  skipped_disabled: "ignorado (desativado)",
   consolidate: "recomendação consolidada",
   persist_audit_trail_failed: "falha ao gravar trilha de auditoria",
 };
@@ -730,6 +732,17 @@ function citationsCard(citations, ctxById) {
     const fullText = ctx ? ctx.text : c.excerpt;
     const shortExcerpt = truncate(c.excerpt, 200);
     const open = () => openClauseModal(ctx && ctx.title, fullText);
+    const relevanceBadge =
+      c.retrieval_source === "exclusion_co_retrieval"
+        ? h("span", { class: "pill pill--ghost" }, "exclusão co-recuperada")
+        : c.relevance_score == null
+          ? h("span", { class: "donut-caption" }, "relevância —")
+          : h(
+              "div",
+              { class: "row", style: "gap:8px" },
+              h("span", { class: "donut-caption" }, "relevância"),
+              relevanceDonut(c.relevance_score),
+            );
 
     card.append(
       h(
@@ -739,12 +752,7 @@ function citationsCard(citations, ctxById) {
           "div",
           { class: "row", style: "justify-content:space-between;align-items:center" },
           h("span", { class: "pill pill--ghost" }, c.clause_type),
-          h(
-            "div",
-            { class: "row", style: "gap:8px" },
-            h("span", { class: "donut-caption" }, "relevância"),
-            relevanceDonut(c.relevance_score),
-          ),
+          relevanceBadge,
         ),
         src,
         h("blockquote", { class: "excerpt", lang: "pt-BR", onclick: open }, shortExcerpt || "—"),
@@ -933,7 +941,8 @@ function checkpointCard(id, a, ctxById) {
         inputs.forEach((i) => (o[i.dataset.field] = i.value.trim()));
         const orig = (a.citations || []).find((c) => c.clause_id === o.clause_id);
         o.excerpt = orig ? orig.excerpt : o.clause_id;
-        o.relevance_score = orig ? orig.relevance_score : 0;
+        o.relevance_score = orig ? orig.relevance_score : null;
+        o.retrieval_source = orig ? orig.retrieval_source : "rerank";
         return o;
       });
       if (!citations.length) {

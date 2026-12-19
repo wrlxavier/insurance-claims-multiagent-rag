@@ -92,14 +92,49 @@ def test_the_default_classifier_is_the_no_op() -> None:
 
 
 @pytest.mark.unit
-def test_no_op_classifier_flags_nothing_and_returns_no_state_change() -> None:
+def test_no_op_classifier_emits_skipped_disabled_audit_event_and_nothing_else() -> None:
     state: dict[str, object] = {
         "claim_id": "c1",
         "raw_claim_text": "bati o carro",
         "citations": [_citation("doc-1:1.1", "clausula de cobertura")],
     }
     out = injection_scan(cast(ClaimState, state), Runtime(context=_context()))
-    assert out == {}
+
+    assert set(out.keys()) == {"audit_trail"}
+    events = cast(list[AuditEvent], out["audit_trail"])
+    assert len(events) == 1
+    event = events[0]
+    assert event.node == "injection_scan"
+    assert event.action == "skipped_disabled"
+    assert event.model is None
+    assert event.model_version is None
+    assert event.token_usage is None
+    assert event.confidence is None
+    assert "spans=2" in (event.node_input or "")
+    assert "classifier=disabled" in (event.node_input or "")
+
+
+@pytest.mark.unit
+def test_active_classifier_with_no_flags_emits_scan_clean_audit_event() -> None:
+    classifier = _FakeClassifier(flagged_sources=set())
+    state: dict[str, object] = {
+        "claim_id": "c1",
+        "raw_claim_text": "bati o carro",
+        "citations": [_citation("doc-1:1.1", "clausula de cobertura")],
+    }
+    out = injection_scan(cast(ClaimState, state), Runtime(context=_context(classifier)))
+
+    assert set(out.keys()) == {"audit_trail"}
+    events = cast(list[AuditEvent], out["audit_trail"])
+    assert len(events) == 1
+    event = events[0]
+    assert event.node == "injection_scan"
+    assert event.action == "scan_clean"
+    assert event.model is None
+    assert event.model_version is None
+    assert event.confidence is None
+    assert "spans=2" in (event.node_input or "")
+    assert "flagged=0" in (event.node_input or "")
 
 
 @pytest.mark.unit

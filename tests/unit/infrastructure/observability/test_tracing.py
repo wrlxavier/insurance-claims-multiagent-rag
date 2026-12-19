@@ -17,7 +17,10 @@ Langfuse -- the compose ``tracing`` profile is deliberately not a CI dependency.
 """
 
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import cycle
+from threading import Thread
+from time import sleep
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -38,6 +41,7 @@ from infrastructure.observability.tracing import (
     TRACE_NAME,
     LangfuseTracer,
     NullTracer,
+    _is_langfuse_reachable,
     build_tracer,
     model_price_definitions,
     register_model_prices,
@@ -56,6 +60,8 @@ DEAD_HOST = "http://127.0.0.1:1"
 
 def _llm_settings(
     *,
+    fast_model: str = "fake-fast-model",
+    reasoning_model: str = "fake-reasoning-model",
     fast_input: float = 0.14,
     fast_output: float = 0.28,
     reasoning_input: float = 1.1154,
@@ -64,8 +70,8 @@ def _llm_settings(
     return LlmSettings(
         LLM_PROVIDER=LlmProvider.OPENAI,
         LLM_API_KEY="test-key",
-        LLM_MODEL_FAST="fake-fast-model",
-        LLM_MODEL_REASONING="fake-reasoning-model",
+        LLM_MODEL_FAST=fast_model,
+        LLM_MODEL_REASONING=reasoning_model,
         EMBEDDING_MODEL="embed-model",
         RERANKER_MODEL="rerank-model",
         LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD=fast_input,
@@ -182,6 +188,58 @@ def test_build_tracer_returns_a_langfuse_tracer_when_configured() -> None:
     tracer.shutdown()
 
 
+@pytest.mark.unit
+def test_build_tracer_fails_fast_when_langfuse_host_is_unreachable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("WARNING", logger="infrastructure.observability.tracing"):
+        tracer = build_tracer(observability=_observability(), llm=_llm_settings())
+
+    assert isinstance(tracer, NullTracer)
+    assert tracer.callbacks() == []
+    assert "tracing.host_unreachable" in caplog.text
+
+
+@pytest.mark.unit
+def test_langfuse_reachability_probe_checks_health_endpoint() -> None:
+    state = {"status": 200, "delay": 0.0}
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if state["delay"]:
+                sleep(state["delay"])
+            if self.path != "/api/public/health":
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(int(state["status"]))
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        assert _is_langfuse_reachable(f"{base_url}/", timeout_seconds=1.0) is True
+
+        state["status"] = 503
+        assert _is_langfuse_reachable(base_url, timeout_seconds=1.0) is False
+
+        state["status"] = 200
+        state["delay"] = 0.5
+        assert _is_langfuse_reachable(base_url, timeout_seconds=0.1) is False
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert _is_langfuse_reachable("ftp://127.0.0.1:3000") is False
+    assert _is_langfuse_reachable("") is False
+    assert _is_langfuse_reachable(DEAD_HOST, timeout_seconds=0.5) is False
+
+
 # ---- the no-op ---------------------------------------------------------
 
 
@@ -272,6 +330,40 @@ def test_registered_prices_cover_reasoning_tokens() -> None:
     assert prices["input"] == pytest.approx(1.1154e-6)
     # The API rejects flat prices alongside tiers, so only tiers may be sent.
     assert "input_price" not in captured[1]
+
+
+@pytest.mark.unit
+def test_register_model_prices_deduplicates_identical_fast_and_reasoning_models() -> (
+    None
+):
+    captured: list[dict[str, Any]] = []
+
+    class _FakeModels:
+        def list(self, *, page: int, limit: int) -> Any:
+            return SimpleNamespace(data=[], meta=SimpleNamespace(total_pages=1))
+
+        def upsert(self, model_id: str, **kwargs: Any) -> None:
+            captured.append({"id": model_id, **kwargs})
+
+    client = cast(Langfuse, SimpleNamespace(api=SimpleNamespace(models=_FakeModels())))
+    shared_llm = _llm_settings(
+        fast_model="shared-model",
+        reasoning_model="shared-model",
+        fast_input=0.1,
+        fast_output=0.2,
+        reasoning_input=1.0,
+        reasoning_output=2.0,
+    )
+
+    definitions = model_price_definitions(shared_llm)
+    assert definitions == [("shared-model", 1.0e-6, 2.0e-6)]
+
+    register_model_prices(client, shared_llm)
+    assert [call["model_name"] for call in captured] == ["shared-model"]
+    prices = captured[0]["pricing_tiers"][0].prices
+    assert prices["input"] == pytest.approx(1.0e-6)
+    assert prices["output"] == pytest.approx(2.0e-6)
+    assert prices["output_reasoning"] == pytest.approx(2.0e-6)
 
 
 # ---- the spans a real run produces -------------------------------------

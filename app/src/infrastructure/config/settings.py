@@ -44,10 +44,11 @@ class ObservabilitySettings(BaseSettings):
     # Langfuse Cloud: this project ships the server it traces to, so the default
     # is the one `docker compose --profile tracing up -d` brings up.
     langfuse_host: str = Field(alias="LANGFUSE_HOST", default="http://localhost:3000")
-    # [M5-07] the off switch. Separate from the keys so tracing can be disabled
-    # without deleting credentials -- which is what makes "the service runs
-    # without it" testable rather than merely claimed.
-    tracing_enabled: bool = Field(alias="TRACING_ENABLED", default=True)
+    # [M5-07] opt-in switch (default False, matching `.env.example`). Separate
+    # from the keys so tracing can be toggled without deleting credentials --
+    # which is what makes "the service runs without it" testable rather than
+    # merely claimed.
+    tracing_enabled: bool = Field(alias="TRACING_ENABLED", default=False)
 
     @property
     def tracing_active(self) -> bool:
@@ -237,10 +238,11 @@ class LlmSettings(BaseSettings):
     )
 
     # No default price: a list price is only meaningful for a specific model
-    # on a specific route, so a stale figure would silently misprice whatever
-    # model is actually configured. Unset means $0 in cost reporting -- set
-    # these for the model you choose. See docs/GETTING_STARTED.md for the
-    # prices this project's own bundled model was validated against.
+    # on a specific route, and the app does not query OpenRouter or OpenAI
+    # billing APIs automatically. Blank/unset values default to 0.0, so cost
+    # reporting computes as $0.00 even when real tokens are consumed -- set
+    # these to your chosen model/route's list prices (see
+    # docs/GETTING_STARTED.md §3 for background).
     llm_vision_input_cost_per_1m_tokens_usd: float = Field(
         alias="LLM_VISION_INPUT_COST_PER_1M_TOKENS_USD", default=0.0
     )
@@ -252,11 +254,13 @@ class LlmSettings(BaseSettings):
     # the trace UI can price a generation for a model served under a name
     # Langfuse has never seen. No default price -- same rationale as the
     # vision prices above: a list price is only valid for one model on one
-    # route, so it must not silently apply to whatever model is actually
-    # configured. Unset means $0 in cost reporting and in the Langfuse trace
-    # UI. [M5-10] owns the measured cost per assessment; see
-    # docs/GETTING_STARTED.md for the prices this project's own bundled model
-    # was validated against.
+    # route, and the app does not query OpenRouter or OpenAI billing APIs
+    # automatically. Blank/unset values default to 0.0, so cost reporting and
+    # the Langfuse trace UI compute as $0.00 even when real tokens are
+    # consumed. [M5-10] owns the measured cost per assessment;
+    # `scripts/eval_performance.py` emits a warning when tokens are consumed
+    # with 0.0 pricing. See docs/GETTING_STARTED.md §3 for the benchmarked
+    # fast/reasoning example prices.
     llm_fast_input_cost_per_1m_tokens_usd: float = Field(
         alias="LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD", default=0.0
     )
@@ -298,9 +302,9 @@ class LlmSettings(BaseSettings):
 
     # [M5-08 Appendix] the optional runtime prompt-injection classifier -- the
     # off switch, separate from the model choice, mirrors
-    # ObservabilitySettings.tracing_enabled: opt-in (default False, unlike
-    # tracing's default-on) because this is an advisory defense-in-depth
-    # layer, not the containment this project actually relies on ([M5-08]).
+    # ObservabilitySettings.tracing_enabled: opt-in (default False) because
+    # this is an advisory defense-in-depth layer, not the containment this
+    # project actually relies on ([M5-08]).
     # See infrastructure.graph.context.InjectionClassifierPort.
     prompt_injection_classifier_enabled: bool = Field(
         alias="PROMPT_INJECTION_CLASSIFIER_ENABLED", default=False
@@ -392,6 +396,15 @@ class EmbeddingSettings(BaseSettings):
     # the direct analog of LLM_CLASSIFICATION_MAX_WORKERS. 64 is the module
     # default in infrastructure.rag.embedding_pipeline.
     embedding_batch_size: int = Field(alias="EMBEDDING_BATCH_SIZE", default=64)
+
+    # Torch device used by `make embed-chunks`: "auto" (CUDA if available, else
+    # CPU, with CPU fallback if CUDA OOM persists at batch_size=1), "cpu", or
+    # "cuda" (no silent CPU fallback). Like EMBEDDING_BATCH_SIZE, this is a pure
+    # operational lever with no effect on the stored vectors and is deliberately
+    # excluded from embedding_config.config_fingerprint() per [M1-09].
+    embedding_device: Literal["auto", "cpu", "cuda"] = Field(
+        alias="EMBEDDING_DEVICE", default="auto"
+    )
 
 
 class QueueSettings(BaseSettings):

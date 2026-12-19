@@ -541,9 +541,18 @@ the M3 retrievers (`HybridRetriever` → cross-encoder rerank → optional
 `ExclusionCoRetrievalRetriever`) and hydrates from the chunk corpus. It reranks by
 hand rather than through `RerankingRetriever`, which discards the scores the gate
 needs — the same reason `scripts/eval_insufficient_context_gate.py` re-implements
-that step. A co-retrieved exclusion clause carries `score = 0.0`: co-retrieval
-never re-scores, so rank-1 — the gate's only score signal — is unchanged, and the
-gate's calibration (hybrid + rerank, no co-retrieval) still holds.
+that step. Amended by **#162**: a co-retrieved exclusion clause that never ran
+through the cross-encoder now carries `score = None` (`relevance_score: null` on
+`Citation`) and `retrieval_source = "exclusion_co_retrieval"`, whereas reranked
+candidates carry their clamped cross-encoder score (`>= 0.0`) and
+`retrieval_source = "rerank"`. Previously, co-retrieved exclusions used a
+`0.0` sentinel that was indistinguishable from a negative cross-encoder logit
+clamped to `0.0`. Co-retrieval still never re-scores and is excluded from
+`GateSignals.reranked_scores`, so rank-1 — the gate's only score signal — is
+unchanged and the gate's calibration still holds. Related text-cleanup items
+surfaced alongside #162 (residual mid-word hyphenation breaks and section-local
+repeated headers) are tracked for a coordinated corpus + `m3-embedding-cache-v2`
+release rather than patched inline (`docs/PARSING.md`, `docs/EMBEDDINGS.md`).
 
 **Why `context_sufficient` is the node's, not the router's.** The gate decision is
 retrieval's concern; the routing is topology. The node records the boolean and the
@@ -1437,11 +1446,13 @@ The classifier is exercised by a new, fixed node — `injection_scan` — added
 to the existing parallel fan-out alongside `compatibility`/`consistency`
 ([M4-07]'s topology, extended: `infrastructure.graph.build`). It runs on
 every claim; when the classifier is `NO_CLASSIFIER` (the default,
-`PROMPT_INJECTION_CLASSIFIER_ENABLED=false`), every `classify()` call is a
-no-op. When enabled, it scores the claim narrative and every retrieved
-clause excerpt and, for each flagged span, appends one `AuditEvent`
-(`node="injection_scan"`, `confidence=<score>`) — nothing else.
-**`injection_scan` returns only `audit_trail` or `{}`; no verdict, citation,
+`PROMPT_INJECTION_CLASSIFIER_ENABLED=false`), no model is consulted and the
+node emits a single `AuditEvent` (`node="injection_scan"`,
+`action="skipped_disabled"`). When enabled, it scores the claim narrative and
+every retrieved clause excerpt and appends one `AuditEvent`
+(`node="injection_scan"`, `action="flagged"`, `confidence=<score>`) per
+flagged span, or a single `action="scan_clean"` event when nothing is flagged.
+**`injection_scan` returns only `audit_trail`; no verdict, citation,
 or routing decision is ever conditioned on its output.** That is what makes
 "advisory, never blocking" a structural fact about the code, matching the
 Appendix's own framing ("non-blocking evaluation... optional defense-in-depth

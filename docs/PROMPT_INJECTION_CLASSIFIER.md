@@ -31,12 +31,14 @@ Code:
 alongside `compatibility`/`consistency` ([M4-07]'s topology, extended) --
 `app/src/infrastructure/graph/build.py`. It runs on every claim regardless of
 the toggle; when `PROMPT_INJECTION_CLASSIFIER_ENABLED=false` (the default),
-`runtime.context.classifier` is `NO_CLASSIFIER` and every `classify()` call
-is a trivial no-op, so the node contributes nothing and costs nothing worth
-special-casing. When enabled, a flagged span becomes one `AuditEvent`
-(`node="injection_scan"`, `action="flagged"`, `confidence=<score>`) -- an
-advisory signal for a human reviewer. **The node returns only `audit_trail`
-or `{}`; no verdict, citation, or routing decision is ever conditioned on
+`runtime.context.classifier` is `NO_CLASSIFIER`, no model is consulted, and
+the node records a single `AuditEvent` (`node="injection_scan"`,
+`action="skipped_disabled"`) so live progress and the durable audit trail
+reflect that the node ran. When enabled, each flagged span becomes one
+`AuditEvent` (`node="injection_scan"`, `action="flagged"`,
+`confidence=<score>`) -- an advisory signal for a human reviewer -- and an
+unflagged pass records `action="scan_clean"`. **The node returns only
+`audit_trail`; no verdict, citation, or routing decision is ever conditioned on
 its output** -- structural, not a policy, per `InjectionClassifierPort`'s
 "must not raise" / non-blocking contract.
 

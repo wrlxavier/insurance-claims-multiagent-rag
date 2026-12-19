@@ -24,6 +24,7 @@ Run via ``make parse``, which chains this after ``extract-text``,
 from ``data/policies/raw/`` to ``build/``, in one command.
 """
 
+import argparse
 from pathlib import Path
 from typing import Literal
 
@@ -35,6 +36,7 @@ from application.use_cases.clause_segmentation import CLAUSE_SEGMENTATION_VERSIO
 from domain.clause_tree import ClauseTree
 from infrastructure.config.llm_client_factory import build_chat_model
 from infrastructure.config.settings import get_llm_settings
+from infrastructure.llm_errors import is_transient_llm_error
 from infrastructure.parsing.clause_schema import (
     SCHEMA_VERSION,
     ParsedClauseRecord,
@@ -91,7 +93,9 @@ def resolve_source(extraction_mode: str) -> Literal["text", "ocr"]:
     return "ocr" if extraction_mode == "ocr_required" else "text"
 
 
-def run_build_corpus() -> tuple[list[ParsedClauseRecord], dict[str, int]]:
+def run_build_corpus(
+    *, allow_fallback: bool = False
+) -> tuple[list[ParsedClauseRecord], dict[str, int]]:
     """Classify and flatten every document's clause tree. Returns (records, counts)."""
     manifest_records = read_manifest(MANIFEST_PATH)
     rules = load_classification_rules(RULES_PATH)
@@ -120,6 +124,8 @@ def run_build_corpus() -> tuple[list[ParsedClauseRecord], dict[str, int]]:
             rules,
             classifier,
             max_workers=llm_settings.llm_classification_max_workers,
+            is_transient=is_transient_llm_error,
+            allow_fallback=allow_fallback,
         )
         source = resolve_source(entry["extraction_mode"])
         document_records = [
@@ -132,9 +138,26 @@ def run_build_corpus() -> tuple[list[ParsedClauseRecord], dict[str, int]]:
     return records, counts
 
 
-def main() -> None:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build the parsed-clause corpus under build/."
+    )
+    parser.add_argument(
+        "--allow-fallback",
+        action="store_true",
+        help=(
+            "Fall back to (ClauseType.OTHER, 0.0) when transient LLM errors "
+            "exhaust retries. Permanent errors (e.g. HTTP 401/402/403) always "
+            "fail fast."
+        ),
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
     """Build the corpus and write it, plus a build manifest, under ``build/``."""
-    records, counts = run_build_corpus()
+    args = _parse_args(argv)
+    records, counts = run_build_corpus(allow_fallback=args.allow_fallback)
 
     write_parsed_clauses_parquet(records, PARQUET_PATH)
     write_parsed_clauses_jsonl(records, JSONL_PATH)

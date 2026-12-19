@@ -20,7 +20,7 @@ from application.use_cases.run_assessment import RunAssessment
 from infrastructure.bootstrap import build_core_components
 from infrastructure.clock import SystemClock
 from infrastructure.config.settings import get_queue_settings
-from infrastructure.llm_errors import is_transient_llm_error
+from infrastructure.llm_errors import is_transient_llm_error, sanitize_llm_error
 from infrastructure.observability.correlation import (
     bind_correlation_id,
     generate_correlation_id,
@@ -40,6 +40,7 @@ def build_runner() -> RunAssessment:
         uow_factory=core.uow_factory,
         is_transient=is_transient_llm_error,
         max_attempts=settings.assessment_max_retries,
+        format_error=sanitize_llm_error,
     )
 
 

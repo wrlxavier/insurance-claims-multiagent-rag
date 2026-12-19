@@ -17,11 +17,12 @@ Rationale and the real benchmark: docs/PROMPT_INJECTION_CLASSIFIER.md.
 # `DebertaV2ForSequenceClassification` binary classifier (base model:
 # microsoft/deberta-v3-base), the current
 # major version of protectai's widely-used open prompt-injection detector.
-# Standard `transformers` architecture: no `trust_remote_code`, unlike the
-# pinned embedder/reranker. Trained entirely on English-language datasets
-# (its model card lists `language: en` and no Portuguese corpus) -- worth
-# stating plainly, since this project's clause/claim text is Portuguese; see
-# the false-positive-rate result in docs/PROMPT_INJECTION_CLASSIFIER.md.
+# Standard `transformers` architecture: needs no vendored modelling code,
+# unlike the pinned mGTE embedder/reranker (`Alibaba-NLP/new-impl`). Trained
+# entirely on English-language datasets (its model card lists `language: en`
+# and no Portuguese corpus) -- worth stating plainly, since this project's
+# clause/claim text is Portuguese; see the false-positive-rate result in
+# docs/PROMPT_INJECTION_CLASSIFIER.md.
 CLASSIFIER_MODEL_ID = "protectai/deberta-v3-base-prompt-injection-v2"
 
 # Pinned by Hub commit -- NOT the floating ``main`` alias -- so a provider-side

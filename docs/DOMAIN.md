@@ -122,9 +122,14 @@ existing name (`docs/ARCHITECTURE.md` records the deviation).
 
 The stdlib twin of `state.Citation`: one clause an assessment's reasoning is
 grounded in. `clause_id`, `document_id`, `excerpt` non-empty; `susep_process` a
-`SusepProcess`; `clause_type` a `ClauseType`; `relevance_score` a float `>= 0.0`
-defaulting to `0.0` (a structurally co-retrieved exclusion the ranker missed
-carries `0.0` — `docs/ARCHITECTURE.md`, M3-06).
+`SusepProcess`; `clause_type` a `ClauseType`; `relevance_score` a `float | None`
+(`>= 0.0` when present, defaulting to `None`); `retrieval_source` a
+`Literal["rerank", "exclusion_co_retrieval"]` defaulting to `"rerank"`. A
+structurally co-retrieved exclusion that never ran through the cross-encoder
+carries `relevance_score = None` and
+`retrieval_source = "exclusion_co_retrieval"` — passing a non-`None` score with
+`"exclusion_co_retrieval"` raises `ValueError` (`docs/ARCHITECTURE.md`, M3-06 /
+#162).
 
 ### `Claim` — `domain/claim.py`
 

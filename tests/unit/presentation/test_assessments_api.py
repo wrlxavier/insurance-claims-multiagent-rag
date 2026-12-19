@@ -80,6 +80,87 @@ def test_submit_claim_stores_policy_ref_on_the_job(harness: Harness) -> None:
     assert job.policy_ref == SusepProcess(_CANONICAL_SUSEP).value
 
 
+def test_submit_claim_duplicate_claim_id_without_key_creates_new_run(
+    harness: Harness,
+) -> None:
+    first = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro.", "claim_id": "CLAIM-2026-0007"},
+    )
+    second = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro.", "claim_id": "CLAIM-2026-0007"},
+    )
+
+    assert first.status_code == 202
+    assert second.status_code == 202
+    id1 = first.json()["assessment_id"]
+    id2 = second.json()["assessment_id"]
+    assert id1 != id2
+    assert harness.queue.enqueued == [id1, id2]
+
+
+def test_submit_claim_idempotency_key_replays_original_job(
+    harness: Harness,
+) -> None:
+    first = harness.client.post(
+        "/v1/assessments",
+        json={
+            "raw_text": "Bati o carro.",
+            "policy_ref": _CANONICAL_SUSEP,
+            "claim_id": "CLAIM-2026-0007",
+        },
+        headers={"Idempotency-Key": "idem-001"},
+    )
+    replay = harness.client.post(
+        "/v1/assessments",
+        json={
+            "raw_text": "Bati o carro.",
+            "policy_ref": "15414610650202459",
+            "claim_id": "CLAIM-2026-0007",
+        },
+        headers={"idempotency-key": "idem-001"},
+    )
+
+    assert first.status_code == 202
+    assert replay.status_code == 202
+    assert replay.json() == first.json()
+    assert replay.headers["location"] == first.headers["location"]
+    assert harness.queue.enqueued == [first.json()["assessment_id"]]
+
+
+def test_submit_claim_idempotency_key_conflict_is_409(harness: Harness) -> None:
+    first = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro.", "claim_id": "CLAIM-1"},
+        headers={"Idempotency-Key": "idem-conflict"},
+    )
+    conflict = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Outro sinistro.", "claim_id": "CLAIM-1"},
+        headers={"Idempotency-Key": "idem-conflict"},
+    )
+
+    assert first.status_code == 202
+    assert conflict.status_code == 409
+    error = conflict.json()["error"]
+    assert error["code"] == "idempotency_key_conflict"
+    assert error["details"] == {"idempotency_key": "idem-conflict"}
+    assert harness.queue.enqueued == [first.json()["assessment_id"]]
+
+
+def test_submit_claim_blank_idempotency_key_is_422(harness: Harness) -> None:
+    response = harness.client.post(
+        "/v1/assessments",
+        json={"raw_text": "Bati o carro."},
+        headers={"Idempotency-Key": "   "},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert harness.queue.enqueued == []
+
+
 def test_get_pending_assessment_reads_as_pending(harness: Harness) -> None:
     harness.job_store["a1"] = make_job(assessment_id="a1")
 
@@ -134,8 +215,34 @@ def test_get_assessment_returns_structured_citations(harness: Harness) -> None:
         "clause_type",
         "excerpt",
         "relevance_score",
+        "retrieval_source",
     }
+    assert citation["retrieval_source"] == "rerank"
     assert body["decision"] is None
+
+
+def test_get_assessment_renders_co_retrieved_exclusion_with_null_score(
+    harness: Harness,
+) -> None:
+    harness.store["a1"] = make_record(
+        assessment_id="a1",
+        citations=(
+            make_citation(clause_id="doc:1.1", relevance_score=0.83),
+            make_citation(
+                clause_id="doc:11",
+                clause_type=ClauseType.EXCLUSION,
+                relevance_score=None,
+                retrieval_source="exclusion_co_retrieval",
+            ),
+        ),
+    )
+
+    body = harness.client.get("/v1/assessments/a1").json()
+
+    assert body["citations"][0]["relevance_score"] == pytest.approx(0.83)
+    assert body["citations"][0]["retrieval_source"] == "rerank"
+    assert body["citations"][1]["relevance_score"] is None
+    assert body["citations"][1]["retrieval_source"] == "exclusion_co_retrieval"
 
 
 def test_get_assessment_abstain_record_has_empty_citations(harness: Harness) -> None:
@@ -243,6 +350,69 @@ def test_decision_edit_records_the_edited_assessment(harness: Harness) -> None:
     assert body["decision"]["edited_assessment"]["verdict"] == "incompatible"
     # the system's own verdict is untouched
     assert body["verdict"] == "compatible"
+
+
+def test_decision_edit_preserves_co_retrieved_exclusion_and_rejects_scored_one(
+    harness: Harness,
+) -> None:
+    harness.store["a1"] = _awaiting()
+    harness.clauses["c:11"] = make_policy_clause(
+        clause_id="c:11", clause_type=ClauseType.EXCLUSION
+    )
+
+    bad = harness.client.post(
+        "/v1/assessments/a1/decision",
+        json={
+            "decision": "edit",
+            "edited": {
+                "verdict": "incompatible",
+                "reasoning": "Exclusão aplicável.",
+                "recommended_action": "Negar.",
+                "confidence": 0.6,
+                "citations": [
+                    {
+                        "clause_id": "c:11",
+                        "document_id": "doc",
+                        "susep_process": _CANONICAL_SUSEP,
+                        "clause_type": "exclusion",
+                        "excerpt": "trecho",
+                        "relevance_score": 0.0,
+                        "retrieval_source": "exclusion_co_retrieval",
+                    }
+                ],
+            },
+        },
+    )
+    assert bad.status_code == 422
+    assert bad.json()["error"]["code"] == "invalid_request"
+
+    good = harness.client.post(
+        "/v1/assessments/a1/decision",
+        json={
+            "decision": "edit",
+            "edited": {
+                "verdict": "incompatible",
+                "reasoning": "Exclusão aplicável.",
+                "recommended_action": "Negar.",
+                "confidence": 0.6,
+                "citations": [
+                    {
+                        "clause_id": "c:11",
+                        "document_id": "doc",
+                        "susep_process": _CANONICAL_SUSEP,
+                        "clause_type": "exclusion",
+                        "excerpt": "trecho",
+                        "relevance_score": None,
+                        "retrieval_source": "exclusion_co_retrieval",
+                    }
+                ],
+            },
+        },
+    )
+    assert good.status_code == 200
+    edited_cite = good.json()["decision"]["edited_assessment"]["citations"][0]
+    assert edited_cite["relevance_score"] is None
+    assert edited_cite["retrieval_source"] == "exclusion_co_retrieval"
 
 
 def test_decision_edit_without_payload_is_422(harness: Harness) -> None:

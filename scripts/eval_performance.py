@@ -52,6 +52,7 @@ import logging
 import platform
 import signal
 import statistics
+import sys
 import threading
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
@@ -623,7 +624,10 @@ def run_performance_eval(
         engine.dispose()
 
     meta = _build_meta(settings=settings, claims=claims, repeats=repeats, limit=limit)
-    return _summarise(rows, errors, settings=settings, meta=meta)
+    result = _summarise(rows, errors, settings=settings, meta=meta)
+    for warning in result.warnings:
+        print(f"WARNING: {warning}", file=sys.stderr, flush=True)
+    return result
 
 
 def _build_meta(
@@ -726,10 +730,11 @@ class PerformanceResult:
     per_node_cost: list[_NodeCost]
     parallel: _ParallelComparison | None
     rows: list[_ClaimPerf] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         """The JSON-serialisable view written to ``eval/runs/performance.json``."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "meta": self.meta,
             "n_claims": self.n_claims,
@@ -744,6 +749,9 @@ class PerformanceResult:
                 vars(self.parallel) if self.parallel is not None else None
             ),
         }
+        if self.warnings:
+            payload["warnings"] = list(self.warnings)
+        return payload
 
 
 def _call_cost(
@@ -840,6 +848,11 @@ def _summarise(
     parallel = _parallel_comparison(
         scored, rates=rates, fast_model=fast_model, reasoning_model=reasoning_model
     )
+    warnings = _pricing_warnings(
+        scored,
+        settings=settings,
+        total_run_usd=cost_per_assessment["total_run_usd"],
+    )
 
     return PerformanceResult(
         meta=meta,
@@ -853,7 +866,80 @@ def _summarise(
         per_node_cost=per_node_cost,
         parallel=parallel,
         rows=rows,
+        warnings=warnings,
     )
+
+
+def _pricing_warnings(
+    scored: Sequence[_ClaimPerf],
+    *,
+    settings: LlmSettings,
+    total_run_usd: float,
+) -> list[str]:
+    """Warn when tokens were consumed while configured per-1M pricing is 0.0."""
+    total_input = sum(c.input_tokens for r in scored for c in r.calls)
+    total_output = sum(c.output_tokens for r in scored for c in r.calls)
+    total_tokens = total_input + total_output
+    if total_tokens <= 0:
+        return []
+
+    # Match `token_cost.per_token_rates` / `price_call`: when both tiers share
+    # one model id, the reasoning rate wins in `rates`.
+    same_model = settings.llm_model_fast == settings.llm_model_reasoning
+    used_fast_input = 0
+    used_fast_output = 0
+    used_reasoning_input = 0
+    used_reasoning_output = 0
+
+    for row in scored:
+        for call in row.calls:
+            if call.model == settings.llm_model_reasoning:
+                use_reasoning = True
+            elif call.model == settings.llm_model_fast:
+                use_reasoning = same_model
+            else:
+                use_reasoning = same_model or call.tier == "reasoning"
+
+            if use_reasoning:
+                used_reasoning_input += call.input_tokens
+                used_reasoning_output += call.output_tokens
+            else:
+                used_fast_input += call.input_tokens
+                used_fast_output += call.output_tokens
+
+    zero_keys: list[str] = []
+    if used_fast_input > 0 and settings.llm_fast_input_cost_per_1m_tokens_usd == 0.0:
+        zero_keys.append("LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD")
+    if used_fast_output > 0 and settings.llm_fast_output_cost_per_1m_tokens_usd == 0.0:
+        zero_keys.append("LLM_FAST_OUTPUT_COST_PER_1M_TOKENS_USD")
+    if (
+        used_reasoning_input > 0
+        and settings.llm_reasoning_input_cost_per_1m_tokens_usd == 0.0
+    ):
+        zero_keys.append("LLM_REASONING_INPUT_COST_PER_1M_TOKENS_USD")
+    if (
+        used_reasoning_output > 0
+        and settings.llm_reasoning_output_cost_per_1m_tokens_usd == 0.0
+    ):
+        zero_keys.append("LLM_REASONING_OUTPUT_COST_PER_1M_TOKENS_USD")
+
+    if not zero_keys:
+        return []
+
+    keys_list = ", ".join(zero_keys)
+    impact = (
+        "Total run cost computed as $0.00"
+        if total_run_usd == 0.0
+        else f"Total run cost ({_fmt_usd(total_run_usd)}) understates real spend"
+    )
+    return [
+        f"Consumed {total_tokens:,} tokens ({total_input:,} input, "
+        f"{total_output:,} output) while configured per-1M-token pricing is "
+        f"0.0 for: {keys_list}. {impact} because the app does not query "
+        "OpenRouter/OpenAI billing APIs automatically. Set these "
+        "LLM_*_COST_PER_1M_TOKENS_USD values in .env to your chosen "
+        "model/route list prices (see docs/GETTING_STARTED.md)."
+    ]
 
 
 def _per_node_cost(
@@ -1052,6 +1138,12 @@ def render_markdown(result: PerformanceResult) -> str:
         "",
         "## Token cost per assessment",
         "",
+    ]
+    if result.warnings:
+        for warning in result.warnings:
+            lines.append(f"> **WARNING:** {warning}")
+        lines.append("")
+    lines += [
         f"**Mean {_fmt_usd(cost['mean_usd'])} / assessment, p95 "
         f"{_fmt_usd(cost['p95_usd'])}.** Whole run: {_fmt_usd(cost['total_run_usd'])} "
         f"over {cost['total_input_tokens']:,} input + "

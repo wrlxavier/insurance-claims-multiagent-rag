@@ -300,3 +300,42 @@ def test_the_audit_trail_and_the_record_are_written_atomically(api: Api) -> None
             {"tid": assessment_id},
         ).scalar_one()
     assert rows > 0  # the fold committed the trail alongside the DECIDED record
+
+
+def test_idempotency_key_deduplicates_and_detects_payload_conflict(api: Api) -> None:
+    client = api.client
+    payload = {"raw_text": "Bati o carro.", "claim_id": "CLAIM-2026-0007"}
+
+    first = client.post(
+        "/v1/assessments", json=payload, headers={"Idempotency-Key": "it-key-1"}
+    )
+    assert first.status_code == 202, first.text
+    first_id = first.json()["assessment_id"]
+
+    replay = client.post(
+        "/v1/assessments", json=payload, headers={"Idempotency-Key": "it-key-1"}
+    )
+    assert replay.status_code == 202, replay.text
+    assert replay.json()["assessment_id"] == first_id
+    assert replay.headers["location"] == f"/v1/assessments/{first_id}"
+
+    conflict = client.post(
+        "/v1/assessments",
+        json={"raw_text": "Narrativa diferente.", "claim_id": "CLAIM-2026-0007"},
+        headers={"Idempotency-Key": "it-key-1"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error"]["code"] == "idempotency_key_conflict"
+
+    # Re-submitting the same claim_id with a distinct key creates a new run.
+    reassessment = client.post(
+        "/v1/assessments", json=payload, headers={"Idempotency-Key": "it-key-2"}
+    )
+    assert reassessment.status_code == 202, reassessment.text
+    second_id = reassessment.json()["assessment_id"]
+    assert second_id != first_id
+
+    listed = client.get(
+        "/v1/assessments", params={"claim_id": "CLAIM-2026-0007"}
+    ).json()
+    assert {row["assessment_id"] for row in listed} == {first_id, second_id}

@@ -15,6 +15,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from domain.citation import RetrievalSource
 from domain.clause_classification import ClauseType
 from infrastructure.config.enums import LlmProvider
 from infrastructure.config.settings import LlmSettings
@@ -58,7 +59,11 @@ class _RecordingRetriever:
 
 
 def _hit(
-    clause_id: str, score: float, *, clause_type: ClauseType = ClauseType.COVERAGE
+    clause_id: str,
+    score: float | None,
+    *,
+    clause_type: ClauseType = ClauseType.COVERAGE,
+    retrieval_source: RetrievalSource = "rerank",
 ) -> RetrievedClause:
     return RetrievedClause(
         clause_id=clause_id,
@@ -67,6 +72,7 @@ def _hit(
         clause_type=clause_type,
         excerpt=f"Texto da {clause_id}.",
         score=score,
+        retrieval_source=retrieval_source,
     )
 
 
@@ -231,9 +237,39 @@ def test_retrieval_hydrates_citations_from_the_port_hits() -> None:
     citations = cast(list[Citation], out["citations"])
     assert [c.clause_id for c in citations] == ["doc-1:1.1", "doc-1:2.4"]
     assert citations[0].relevance_score == pytest.approx(0.91)
+    assert citations[0].retrieval_source == "rerank"
     assert citations[0].excerpt == "Texto da doc-1:1.1."
     assert citations[0].document_id == "doc-1"
     assert citations[1].clause_type is ClauseType.EXCLUSION
+    assert citations[1].retrieval_source == "rerank"
+
+
+@pytest.mark.unit
+def test_retrieval_distinguishes_co_retrieved_exclusions_from_clamped_scores() -> None:
+    retriever = _RecordingRetriever(
+        [
+            _hit("doc-1:1.1", 0.91),
+            _hit("doc-1:1.2", -0.35),
+            _hit(
+                "doc-1:11",
+                None,
+                clause_type=ClauseType.EXCLUSION,
+                retrieval_source="exclusion_co_retrieval",
+            ),
+        ]
+    )
+    out = _run(retriever, entities=ExtractedEntities(description="colisão"))
+
+    citations = cast(list[Citation], out["citations"])
+    assert citations[0].relevance_score == pytest.approx(0.91)
+    assert citations[0].retrieval_source == "rerank"
+    # Negative CrossEncoder logit clamps to 0.0 and stays marked as reranked.
+    assert citations[1].relevance_score == 0.0
+    assert citations[1].retrieval_source == "rerank"
+    # Co-retrieved exclusion never passed through the CrossEncoder -> None.
+    assert citations[2].relevance_score is None
+    assert citations[2].retrieval_source == "exclusion_co_retrieval"
+    assert out["context_sufficient"] is True
 
 
 @pytest.mark.unit
@@ -303,7 +339,17 @@ def test_retrieval_records_a_span_with_its_candidates_and_scores() -> None:
     Retrieval makes no LLM call, so the trace's callback handler sees the node
     as a black box; this span is the only place the candidate list appears.
     """
-    retriever = _RecordingRetriever([_hit("doc-1:1.1", 0.91), _hit("doc-1:2.4", 0.72)])
+    retriever = _RecordingRetriever(
+        [
+            _hit("doc-1:1.1", 0.91),
+            _hit(
+                "doc-1:2.4",
+                None,
+                clause_type=ClauseType.EXCLUSION,
+                retrieval_source="exclusion_co_retrieval",
+            ),
+        ]
+    )
     tracer = _RecordingTracer()
 
     _run(
@@ -326,14 +372,16 @@ def test_retrieval_records_a_span_with_its_candidates_and_scores() -> None:
             "susep_process": "15414.900000/2013-00",
             "clause_type": "coverage",
             "score": 0.91,
+            "retrieval_source": "rerank",
         },
         {
             "rank": 2,
             "clause_id": "doc-1:2.4",
             "document_id": "doc-1",
             "susep_process": "15414.900000/2013-00",
-            "clause_type": "coverage",
-            "score": 0.72,
+            "clause_type": "exclusion",
+            "score": None,
+            "retrieval_source": "exclusion_co_retrieval",
         },
     ]
 

@@ -35,12 +35,15 @@ RERANKER_MODEL_ID = "Alibaba-NLP/gte-multilingual-reranker-base"
 # re-upload cannot silently change the weights behind an already-published
 # number. Commit last modified 2025-07-05; re-confirm before bumping.
 #
-# Same caveat as the embedder (embedding_config.py): the ``trust_remote_code``
-# modelling code is loaded from ``Alibaba-NLP/new-impl`` at *its* ``main``, not
-# this revision -- HF's ``repo--module`` auto_map form does not pin it. The
-# ``embed`` group's ``transformers`` pin (the 4.4x line) is what stabilises that
-# RoPE code path; the reranker's config.json declares the same
-# ``transformers_version 4.39.1`` as the embedder's.
+# Same arrangement as the embedder (embedding_config.py): the custom ``new``
+# architecture referenced by ``config.json``'s ``auto_map``
+# (``Alibaba-NLP/new-impl``) is vendored locally under
+# ``infrastructure.rag._vendored.alibaba_new_impl`` from a verified commit and
+# registered via ``infrastructure.rag.new_impl_registry.register_new_impl()``
+# before loading, so no remote code is fetched from ``Alibaba-NLP/new-impl``'s
+# mutable ``main`` branch. The ``embed`` group's ``transformers`` pin (4.4x
+# line) stabilises that vendored RoPE code path; the reranker's config.json
+# declares the same ``transformers_version 4.39.1`` as the embedder's.
 RERANKER_MODEL_REVISION = "8215cf04918ba6f7b6a62bb44238ce2953d8831c"
 
 # Model card / config.json: 8192-token context window. Passed to the
@@ -48,12 +51,13 @@ RERANKER_MODEL_REVISION = "8215cf04918ba6f7b6a62bb44238ce2953d8831c"
 # rather than by the tokenizer's silent default.
 RERANKER_MAX_INPUT_TOKENS = 8192
 
-# gte-multilingual-reranker-base ships the same custom ``New*`` architecture as
-# the embedder (auto_map -> ``Alibaba-NLP/new-impl``), so it must be loaded with
-# ``trust_remote_code=True``. Safe because the weights are fetched at the pinned
-# revision above. Security-sensitive -- a code constant, never `.env`-flippable,
-# per the ``EMBEDDING_TRUST_REMOTE_CODE`` precedent.
-RERANKER_TRUST_REMOTE_CODE = True
+# gte-multilingual-reranker-base uses the same custom ``New*`` architecture as
+# the embedder, which is vendored locally and registered in ``transformers``'
+# auto registries before model load (see ``infrastructure.rag.new_impl_registry``).
+# Keeping ``trust_remote_code=False`` prevents Hugging Face from downloading or
+# executing mutable code from ``Alibaba-NLP/new-impl``. Security-sensitive -- a
+# code constant, never `.env`-flippable, per ``EMBEDDING_TRUST_REMOTE_CODE``.
+RERANKER_TRUST_REMOTE_CODE = False
 
 # How many of the fused hybrid candidates the cross-encoder re-scores before the
 # final top-k cut. Set to 10 -- the shallowest point -- from the ``make
