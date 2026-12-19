@@ -123,14 +123,26 @@ packages the runtime image adds over `python:3.12-slim`.
 ## The `hf_cache` volume
 
 `api` and `worker` both mount a named `hf_cache` volume at
-`/root/.cache/huggingface`. The embedder and reranker's combined weights are
-about 1.2GB (`docs/EMBEDDINGS.md`) and download on first use; without a
-persistent volume, every `docker compose restart` (or a `down`/`up` without
-`-v`) would re-download them. This is the same "download once, cache
-forever" shape `data/cache/embeddings/` already gives the host-side
-`make embed-chunks` path — just a Docker volume instead of a bind mount,
-since the container's HF cache and the host's embedding cache are different
-things (model weights vs. computed vectors).
+`/root/.cache/huggingface`. The embedder and reranker's combined weights and
+tokenizers are about 1.2GB (`docs/EMBEDDINGS.md`) and download at their pinned
+revisions on first use; without a persistent volume, every
+`docker compose restart` (or a `down`/`up` without `-v`) would re-download
+them. This is the same "download once, cache forever" shape
+`data/cache/embeddings/` already gives the host-side `make embed-chunks` path
+— just a Docker volume instead of a bind mount, since the container's HF cache
+and the host's embedding cache are different things (model weights vs. computed
+vectors).
+
+The custom `Alibaba-NLP/new-impl` modelling code (~66 KB: `configuration.py`
+and `modeling.py`) that both mGTE checkpoints reference via `config.json`'s
+`auto_map` is **not** downloaded into `hf_cache` at runtime: it is vendored
+verbatim inside `app/src/infrastructure/rag/_vendored/alibaba_new_impl/` from
+commit `40ced75c3017eb27626c9d4ea981bde21a2662f4` and registered locally with
+`transformers`' auto registries (`new_impl_registry.register_new_impl()`) so
+both models load with `trust_remote_code=False`. Vendoring only the ~66 KB
+Python modules closes the mutable-`main` remote-code gap without baking the
+~1.2 GB model weights into the Docker image (which would push the ~9 GB image
+above 10.2 GB).
 
 ## Demo mode: skipping the embedding cost, not inventing a new mechanism
 
@@ -181,7 +193,10 @@ The built `api`/`worker` image is large (~9GB, measured 2026-09-05) — almost
 entirely `torch`'s default CUDA wheels, pulled in transitively by
 `sentence-transformers` even though the retrieval stack only ever runs on
 CPU (`docs/EMBEDDINGS.md`: "CPU is the conservative headline since a
-reproducer is not assumed to have a GPU"). This is not new to the Docker
+reproducer is not assumed to have a GPU"). For the same reason, model weights
+(~1.2 GB) stay in the `hf_cache` volume rather than being baked into the
+image; only the ~66 KB vendored `Alibaba-NLP/new-impl` Python modules ship
+inside `app/src`. This is not new to the Docker
 image — `uv sync --group embed` already resolves the same CUDA wheels for
 every host-side `make embed-chunks` / `eval-*` run; the image just makes an
 existing project-wide dependency footprint visible in a new place. Trimming
