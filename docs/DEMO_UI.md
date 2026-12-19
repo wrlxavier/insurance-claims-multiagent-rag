@@ -11,7 +11,7 @@ It ships inside the existing stack, no extra setup:
 
 ```bash
 docker compose up -d --build     # postgres, redis, migrate, api, worker
-# (build/ must hold an index — `make fetch-corpus-artifacts && make build-index`)
+# (build/ must hold an index — `make fetch-demo-artifacts && make build-index`)
 ```
 
 Then open **`http://localhost:8000/`** (redirects to `/demo/`). Bare-metal

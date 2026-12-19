@@ -157,20 +157,20 @@ are the exact same shape of script, one release tag later
 (`m3-embedding-cache-v1`), bundling `data/cache/embeddings/cache.jsonl` — the
 content-addressed cache `CachingEmbedder` already reads before ever loading
 the model. With that cache in place, `embed-chunks` re-fills every vector
-from disk in ~2.6 seconds instead of running the model at all. `make
+from disk in ~2.5 s instead of running the model at all (4,385 unique vectors
+across 4,540 chunks; ~31.3 MB compressed / ~74.6 MB extracted). `make
 fetch-demo-artifacts` runs both fetches (corpus + embedding cache) in one
-step; [`docs/GETTING_STARTED.md`](GETTING_STARTED.md) uses it.
+step; [`docs/GETTING_STARTED.md`](GETTING_STARTED.md) uses it as the default
+first-run path.
 
-**What this issue ships, and what it deliberately doesn't (yet).** The
-fetch/package scripts and Makefile targets exist and are ready to use; the
-`m3-embedding-cache-v1` release itself is not published as part of this
-change — publishing it means actually paying the ~41-minute embedding pass
-once and running `gh release create` under a real GitHub identity, which
-stays a deliberate manual step for whoever maintains the repo, not something
-this change does on its own initiative. Until that release exists,
-`fetch-embedding-cache` (and therefore `fetch-demo-artifacts`) fails with a
-clear "has this release been published?" error, and `make build-index` still
-works correctly — it just falls through to the real cold embed.
+**Published releases.** Both `m1-artifacts-v2` (~11.0 MB compressed, corpus +
+chunks + clause trees) and `m3-embedding-cache-v1` (~31.3 MB compressed /
+~74.6 MB extracted, embedding cache) are published on GitHub Releases, so
+`make fetch-demo-artifacts` works out of the box and `make build-index` replays
+all 4,540 chunks from disk without loading PyTorch weights. If you want to
+regenerate vectors locally instead, fetch only the corpus with
+`make fetch-corpus-artifacts` and run `make build-index` (which runs the cold
+local embed).
 
 ## Known limitation: shares a Redis queue name with the integration tests
 
