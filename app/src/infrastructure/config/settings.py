@@ -238,10 +238,11 @@ class LlmSettings(BaseSettings):
     )
 
     # No default price: a list price is only meaningful for a specific model
-    # on a specific route, so a stale figure would silently misprice whatever
-    # model is actually configured. Unset means $0 in cost reporting -- set
-    # these for the model you choose. See docs/GETTING_STARTED.md for the
-    # prices this project's own bundled model was validated against.
+    # on a specific route, and the app does not query OpenRouter or OpenAI
+    # billing APIs automatically. Blank/unset values default to 0.0, so cost
+    # reporting computes as $0.00 even when real tokens are consumed -- set
+    # these to your chosen model/route's list prices (see
+    # docs/GETTING_STARTED.md §3 for background).
     llm_vision_input_cost_per_1m_tokens_usd: float = Field(
         alias="LLM_VISION_INPUT_COST_PER_1M_TOKENS_USD", default=0.0
     )
@@ -253,11 +254,13 @@ class LlmSettings(BaseSettings):
     # the trace UI can price a generation for a model served under a name
     # Langfuse has never seen. No default price -- same rationale as the
     # vision prices above: a list price is only valid for one model on one
-    # route, so it must not silently apply to whatever model is actually
-    # configured. Unset means $0 in cost reporting and in the Langfuse trace
-    # UI. [M5-10] owns the measured cost per assessment; see
-    # docs/GETTING_STARTED.md for the prices this project's own bundled model
-    # was validated against.
+    # route, and the app does not query OpenRouter or OpenAI billing APIs
+    # automatically. Blank/unset values default to 0.0, so cost reporting and
+    # the Langfuse trace UI compute as $0.00 even when real tokens are
+    # consumed. [M5-10] owns the measured cost per assessment;
+    # `scripts/eval_performance.py` emits a warning when tokens are consumed
+    # with 0.0 pricing. See docs/GETTING_STARTED.md §3 for the benchmarked
+    # fast/reasoning example prices.
     llm_fast_input_cost_per_1m_tokens_usd: float = Field(
         alias="LLM_FAST_INPUT_COST_PER_1M_TOKENS_USD", default=0.0
     )
