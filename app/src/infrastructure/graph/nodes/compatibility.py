@@ -20,20 +20,15 @@ When retrieval returned nothing at all the node makes no model call -- there is
 nothing to reason over, so the verdict is ``insufficient_information`` directly.
 """
 
-import time
-from collections.abc import Callable
 from typing import Any, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.runtime import Runtime
 
-from application.use_cases.llm_retry_defaults import (
-    DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-)
 from domain.verdict import Verdict
 from infrastructure.graph.context import GraphContext
+from infrastructure.graph.llm_retry import invoke_with_retry
 from infrastructure.graph.prompts.compatibility import build_compatibility_prompt
 from infrastructure.graph.prompts.untrusted_content import wrap_untrusted
 from infrastructure.graph.reasoning_format import render_reasoning
@@ -157,14 +152,14 @@ def _invoke_grounded(
     Returns ``(last_result, parsed, errors, retries)``. ``errors`` is empty on
     success; non-empty (with ``parsed`` the last attempt's output, or ``None``
     if it never parsed) when every attempt stayed ungrounded. Transient
-    provider failures are handled inside ``_invoke_with_retry`` and propagate.
+    provider failures are handled inside ``invoke_with_retry`` and propagate.
     """
     conversation = list(messages)
     last_result: dict[str, object] | None = None
     last_parsed: CompatibilityOutput | None = None
     last_errors: list[str] = []
     for attempt in range(1, max_attempts + 1):
-        result = _invoke_with_retry(chain, conversation)
+        result = invoke_with_retry(chain, conversation)
         parsed = cast("CompatibilityOutput | None", result.get("parsed"))
         errors = _grounding_errors(parsed, valid_ids)
         if not errors:
@@ -212,32 +207,6 @@ def _correction_message(errors: list[str]) -> str:
         "If you cannot ground the assessment in the retrieved clauses, return "
         "verdict insufficient_information. Answer again."
     )
-
-
-def _invoke_with_retry(
-    chain: Runnable[Any, Any],
-    messages: list[Any],
-    *,
-    max_attempts: int = DEFAULT_LLM_RETRY_MAX_ATTEMPTS,
-    delay_seconds: float = DEFAULT_LLM_RETRY_DELAY_SECONDS,
-    sleep: Callable[[float], None] = time.sleep,
-) -> dict[str, object]:
-    """Invoke ``chain``, retrying a transient failure before re-raising.
-
-    Same shape as ``nodes.intake._invoke_with_retry`` (kept module-local per the
-    [M4-01b] node convention). A grounding failure is not a transient failure --
-    that is handled by ``_invoke_grounded``, which feeds the errors back.
-    """
-    last_exc: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            return cast(dict[str, object], chain.invoke(messages))
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised below
-            last_exc = exc
-            if attempt < max_attempts:
-                sleep(delay_seconds)
-    assert last_exc is not None
-    raise last_exc
 
 
 def _token_usage(raw_message: object) -> TokenUsage | None:

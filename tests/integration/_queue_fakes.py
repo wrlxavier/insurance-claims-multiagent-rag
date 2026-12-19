@@ -28,7 +28,7 @@ from infrastructure.database import (
     sqlalchemy_unit_of_work_factory,
 )
 from infrastructure.graph.orchestrator import LangGraphClaimAssessmentOrchestrator
-from infrastructure.llm_errors import is_transient_llm_error
+from infrastructure.llm_errors import is_transient_llm_error, sanitize_llm_error
 from infrastructure.observability.correlation import (
     bind_correlation_id,
     generate_correlation_id,
@@ -77,6 +77,7 @@ def _run(
             uow_factory=sqlalchemy_unit_of_work_factory(session_factory),
             is_transient=is_transient_llm_error,
             max_attempts=_MAX_ATTEMPTS,
+            format_error=sanitize_llm_error,
         )(assessment_id)
 
 
