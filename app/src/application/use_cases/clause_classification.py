@@ -1,10 +1,11 @@
 """Use case for classifying clauses and attaching provenance."""
 
 import re
+import threading
 import time
 import unicodedata
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
 # tqdm is a pragmatic UI concern in an otherwise UI-agnostic use case --
 # accepted per M1-08b for build_corpus.py's long-running CLI progress needs.
@@ -54,6 +55,14 @@ def build_provenance(
     raise MissingProvenanceError(document_id)
 
 
+class _ClassificationAbortedError(RuntimeError):
+    """Sentinel raised by siblings once another worker fails fatally."""
+
+
+def _never_transient(_exc: BaseException) -> bool:
+    return False
+
+
 def _classify_with_fallback(
     clause: Clause,
     classifier: ClauseClassifierPort,
@@ -61,21 +70,47 @@ def _classify_with_fallback(
     max_attempts: int = CLASSIFICATION_MAX_ATTEMPTS,
     retry_delay_seconds: float = CLASSIFICATION_RETRY_DELAY_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
+    is_transient: Callable[[BaseException], bool] = _never_transient,
+    allow_fallback: bool = False,
+    stop_event: threading.Event | None = None,
 ) -> tuple[ClauseType, float]:
-    """Call the LLM port, retrying transient failures before falling back.
+    """Call the LLM port, failing fast on permanent errors.
 
-    Retries up to ``max_attempts`` times, sleeping ``retry_delay_seconds``
-    between attempts, before falling back to OTHER/0.0 -- no exception ever
-    propagates out of this function.
+    Non-transient errors (as decided by ``is_transient``) are never retried and
+    always propagate immediately, even when ``allow_fallback`` is True.
+    Transient errors are retried up to ``max_attempts`` times, sleeping
+    ``retry_delay_seconds`` between attempts. Once retries are exhausted, the
+    last error propagates unless ``allow_fallback`` is True, in which case
+    ``(ClauseType.OTHER, 0.0)`` is returned.
     """
+    if max_attempts < 1:
+        raise ValueError(f"max_attempts must be >= 1, got {max_attempts}")
     full_text = "\n".join(clause.content_lines)
-    for attempt in range(1, max_attempts + 1):
+    attempt = 1
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            raise _ClassificationAbortedError()
         try:
             return classifier.classify(clause.title, full_text)
-        except Exception:
+        except Exception as exc:
+            if not is_transient(exc):
+                if stop_event is not None:
+                    stop_event.set()
+                raise
             if attempt < max_attempts:
-                sleep(retry_delay_seconds)
-    return ClauseType.OTHER, 0.0
+                if stop_event is not None and stop_event.is_set():
+                    raise _ClassificationAbortedError() from exc
+                if sleep is time.sleep and stop_event is not None:
+                    stop_event.wait(retry_delay_seconds)
+                else:
+                    sleep(retry_delay_seconds)
+                attempt += 1
+                continue
+            if allow_fallback:
+                return ClauseType.OTHER, 0.0
+            if stop_event is not None:
+                stop_event.set()
+            raise
 
 
 def classify_and_enrich_clauses(
@@ -86,6 +121,9 @@ def classify_and_enrich_clauses(
     max_workers: int = 1,
     *,
     sleep: Callable[[float], None] = time.sleep,
+    is_transient: Callable[[BaseException], bool] = _never_transient,
+    allow_fallback: bool = False,
+    preclassified: Mapping[str, tuple[ClauseType, float]] | None = None,
 ) -> list[TypedClause]:
     """Process the clause tree to classify each clause and attach provenance.
 
@@ -101,6 +139,15 @@ def classify_and_enrich_clauses(
             LLM pass's wall-clock time.
         sleep: Sleep function used between retry attempts in the LLM pass --
             overridable in tests to avoid real delays.
+        is_transient: Predicate deciding whether an exception from
+            ``classifier`` is retryable. Defaults to treating all errors as
+            permanent (fail fast, no retry).
+        allow_fallback: When True, transient errors that exhaust retries fall
+            back to ``(ClauseType.OTHER, 0.0)`` instead of raising. Permanent
+            errors always raise regardless of this flag.
+        preclassified: Optional ``clause_id -> (clause_type, confidence)`` map
+            of already-computed LLM classifications to reuse after the rule
+            pass without invoking ``classifier``.
 
     Returns:
         List of TypedClause.
@@ -109,6 +156,7 @@ def classify_and_enrich_clauses(
 
     # First pass: deterministic rules -- always sequential, no I/O.
     rule_matches: dict[str, ClauseType] = {}
+    llm_results: dict[str, tuple[ClauseType, float]] = {}
     pending: list[Clause] = []
     for clause in tree.all_clauses:
         normalized_title = normalize_heading(clause.title)
@@ -117,36 +165,65 @@ def classify_and_enrich_clauses(
                 rule_matches[clause.clause_id] = mapped_type
                 break
         else:
-            pending.append(clause)
+            if preclassified is not None and clause.clause_id in preclassified:
+                llm_results[clause.clause_id] = preclassified[clause.clause_id]
+            else:
+                pending.append(clause)
 
-    # Second pass: LLM fallback for whatever the rules left unmatched.
-    llm_results: dict[str, tuple[ClauseType, float]] = {}
+    # Second pass: LLM fallback for whatever the rules/preclassified map missed.
     if pending:
         if max_workers > 1:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                outcomes = list(
-                    tqdm(
-                        pool.map(
-                            lambda clause: _classify_with_fallback(
-                                clause, classifier, sleep=sleep
-                            ),
-                            pending,
-                        ),
-                        total=len(pending),
-                        desc="Clauses (LLM)",
-                        unit="clause",
-                        leave=False,
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            stop_event = threading.Event()
+            futures: list[Future[tuple[ClauseType, float]]] = []
+            future_to_clause: dict[Future[tuple[ClauseType, float]], Clause] = {}
+            try:
+                for clause in pending:
+                    future = pool.submit(
+                        _classify_with_fallback,
+                        clause,
+                        classifier,
+                        sleep=sleep,
+                        is_transient=is_transient,
+                        allow_fallback=allow_fallback,
+                        stop_event=stop_event,
                     )
-                )
+                    futures.append(future)
+                    future_to_clause[future] = clause
+                first_abort: _ClassificationAbortedError | None = None
+                for future in tqdm(
+                    as_completed(futures),
+                    total=len(pending),
+                    desc="Clauses (LLM)",
+                    unit="clause",
+                    leave=False,
+                ):
+                    try:
+                        outcome = future.result()
+                    except _ClassificationAbortedError as aborted:
+                        first_abort = first_abort or aborted
+                        continue
+                    clause = future_to_clause[future]
+                    llm_results[clause.clause_id] = outcome
+                if first_abort is not None:
+                    raise first_abort
+            except BaseException:
+                stop_event.set()
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
         else:
-            outcomes = [
-                _classify_with_fallback(clause, classifier, sleep=sleep)
-                for clause in tqdm(
-                    pending, desc="Clauses (LLM)", unit="clause", leave=False
+            for clause in tqdm(
+                pending, desc="Clauses (LLM)", unit="clause", leave=False
+            ):
+                llm_results[clause.clause_id] = _classify_with_fallback(
+                    clause,
+                    classifier,
+                    sleep=sleep,
+                    is_transient=is_transient,
+                    allow_fallback=allow_fallback,
                 )
-            ]
-        for clause, outcome in zip(pending, outcomes, strict=True):
-            llm_results[clause.clause_id] = outcome
 
     typed_clauses = []
     for clause in tree.all_clauses:
