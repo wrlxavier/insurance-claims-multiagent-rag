@@ -22,7 +22,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[4]
 def test_model_contract_constants() -> None:
     assert RERANKER_MODEL_ID == "Alibaba-NLP/gte-multilingual-reranker-base"
     assert RERANKER_MAX_INPUT_TOKENS == 8192
-    assert RERANKER_TRUST_REMOTE_CODE is True
+    assert RERANKER_TRUST_REMOTE_CODE is False
     assert RERANK_CANDIDATE_DEPTH >= 10
 
 

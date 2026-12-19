@@ -28,11 +28,16 @@ Retrieval*, EMNLP 2024 industry track, [arXiv:2407.19669](https://arxiv.org/abs/
 | Similarity | cosine over L2-normalised vectors | model card usage examples |
 | License | Apache-2.0 | model card |
 
-It ships a custom `NewModel` architecture, so `sentence-transformers` /
-`transformers` load it with `trust_remote_code=True`
-(`EMBEDDING_TRUST_REMOTE_CODE` in `embedding_config.py`). That is acceptable
-here only because the code is fetched at a pinned revision, not a branch —
-see the next section.
+It uses a custom `NewModel` architecture (`model_type="new"`, referenced via
+`config.json`'s `auto_map` -> `Alibaba-NLP/new-impl`). Rather than loading
+mutable code from `Alibaba-NLP/new-impl`'s `main` branch via
+`trust_remote_code=True`, the two upstream Python modules (`configuration.py`
+and `modeling.py`, ~66 KB) are vendored verbatim at a verified commit
+(`40ced75c3017eb27626c9d4ea981bde21a2662f4`) under
+`app/src/infrastructure/rag/_vendored/alibaba_new_impl/` and registered with
+`transformers`' auto registries before load (`new_impl_registry.register_new_impl()`),
+so `sentence-transformers` loads the checkpoint with
+`trust_remote_code=False` (`EMBEDDING_TRUST_REMOTE_CODE = False`).
 
 ## Why: real Brazilian-Portuguese support (evidence, not assumption)
 
@@ -81,9 +86,13 @@ and query sides to change together.
 Hugging Face Hub commit (last modified 2025-07-05), **not** the floating
 `main` alias. A provider-side re-upload under `main` would silently change
 the vectors behind an already-published Recall@k number; pinning the commit
-makes that impossible without an explicit, reviewable bump. The revision
-also pins the `trust_remote_code` modelling files (`scripts/gte_embedding.py`
-in the repo), which are fetched at the same revision.
+makes that impossible without an explicit, reviewable bump. Because HF's
+`repo--module` `auto_map` syntax (`Alibaba-NLP/new-impl--modeling.NewModel`)
+does not pin the external code repository to `EMBEDDING_MODEL_REVISION`, the
+`Alibaba-NLP/new-impl` modules are vendored locally at commit
+`40ced75c3017eb27626c9d4ea981bde21a2662f4` (verified by SHA-256 in
+`tests/unit/infrastructure/rag/test_new_impl_registry.py`) and loaded with
+`trust_remote_code=False`.
 
 The pin is a code constant, not a `.env` value, by [M1-09]'s per-constant
 rule: the model id, revision, dimensionality, metric, normalisation and
@@ -188,9 +197,10 @@ index limit too, but half-precision storage is the project default.
 ### The real embedder
 
 `infrastructure.rag.sentence_transformer_embedder.SentenceTransformerEmbedder`
-loads the pinned model with `sentence-transformers` and embeds in-process:
+registers the vendored `new` architecture (`register_new_impl()`), loads the
+pinned model with `sentence-transformers` and embeds in-process:
 `SentenceTransformer(EMBEDDING_MODEL_ID, revision=EMBEDDING_MODEL_REVISION,
-trust_remote_code=True)`, then `model.encode(..., normalize_embeddings=True)`.
+trust_remote_code=False)`, then `model.encode(..., normalize_embeddings=True)`.
 
 `sentence-transformers` (and its `torch` / `transformers` dependencies) is the
 optional **`embed`** dependency group in `pyproject.toml`, deliberately kept out
@@ -210,14 +220,21 @@ Two Make targets, composable into [M3-08]'s `make build-index`:
   cache-hit replay it fills Postgres from `cache.jsonl` without ever importing
   `torch` or loading model weights into RAM/VRAM.
 
-**`trust_remote_code` and the `transformers` pin.** On the first run the model's
-`configuration.py` / `modeling.py` are fetched and executed from
-`Alibaba-NLP/new-impl` — and HF's `repo--module` auto-map form loads that at
-*its* `main`, **not** at `EMBEDDING_MODEL_REVISION` (which pins only the
-`gte-multilingual-base` weights). That code's RoPE path raises `IndexError` on
-`transformers >= 5` / `sentence-transformers >= 4`; the `embed` group holds both
-to the tested 4.4x / 3.x line, and the lockfile is the exact pin. An offline
-machine needs a warm Hugging Face cache to reproduce at all.
+**Vendored `Alibaba-NLP/new-impl` and the `transformers` pin.** Both
+`gte-multilingual-base` and `gte-multilingual-reranker-base` declare
+`"model_type": "new"` and point `config.json`'s `auto_map` at
+`Alibaba-NLP/new-impl` without a commit SHA. To prevent `trust_remote_code=True`
+from pulling mutable code from `Alibaba-NLP/new-impl`'s `main` branch (and to
+eliminate Hugging Face's startup remote-code warnings), `configuration.py` and
+`modeling.py` from commit `40ced75c3017eb27626c9d4ea981bde21a2662f4` are
+vendored under `app/src/infrastructure/rag/_vendored/alibaba_new_impl/` and
+registered locally via `new_impl_registry.register_new_impl()`, letting both
+checkpoints load with `trust_remote_code=False`. That vendored RoPE path still
+raises `IndexError` on `transformers >= 5` / `sentence-transformers >= 4`; the
+`embed` group holds both to the tested 4.4x / 3.x line, and the lockfile is the
+exact pin. An offline machine still needs a warm Hugging Face cache for the
+~1.2 GB pinned weights and tokenizers, but never needs network access to
+`Alibaba-NLP/new-impl`.
 
 ## Corpus embedding cost (2026-08-28, AMD Ryzen 5 5600H)
 
@@ -238,7 +255,7 @@ process, `EMBEDDING_BATCH_SIZE=64`), figures from
 | wall-clock, cold | **41.2 min** (2,472 s) — `sentence-transformers` 3.4.1 / `torch` 2.13.0, CPU |
 | throughput | ~500 passage tokens/s |
 | forward passes | 4,524 (16 chunks share an `embedded_text` with an earlier chunk and hit the in-run cache) |
-| one-time model download | ~1.2 GB weights + the `trust_remote_code` files, network-bound, not counted above |
+| one-time model download | ~1.2 GB pinned weights + tokenizer (modelling code is vendored locally), network-bound, not counted above |
 | warm re-run | 0 forward passes — every vector served from `cache.jsonl` |
 | **dollar cost** | **$0.00** (local model) |
 
@@ -319,7 +336,7 @@ anything folded into `config_fingerprint()` is design and stays in code.
 | --- | --- | --- | --- |
 | `EMBEDDING_MODEL_ID`, `EMBEDDING_MODEL_REVISION`, `EMBEDDING_DIMENSIONS`, `DISTANCE_METRIC`, `NORMALIZE_EMBEDDINGS`, `QUERY_PREFIX` / `PASSAGE_PREFIX` | `embedding_config.py` | code constant | in the fingerprint; determine the exact vectors |
 | `EMBEDDING_MAX_INPUT_TOKENS` | `embedding_config.py` | code constant | model capability fact; drives the input-length check |
-| `EMBEDDING_TRUST_REMOTE_CODE` | `embedding_config.py` | code constant | security-sensitive, bound to the revision — must not be `.env`-flippable |
+| `EMBEDDING_TRUST_REMOTE_CODE` | `embedding_config.py` | code constant (`False`) | security-sensitive; kept `False` because `Alibaba-NLP/new-impl` is vendored locally — must not be `.env`-flippable |
 | **`EMBEDDING_BATCH_SIZE`** | was `embedding_pipeline.py`; now **`.env`** via `EmbeddingSettings` (default 64) | **`.env` knob** | pure throughput / memory lever, excluded from the fingerprint; the direct analog of `LLM_CLASSIFICATION_MAX_WORKERS` |
 | **`EMBEDDING_DEVICE`** | `.env` via `EmbeddingSettings` (default `auto`: `auto` / `cpu` / `cuda`) | **`.env` knob** | pure operational lever (device choice does not affect stored vector values), excluded from `config_fingerprint()`; `--device` on `scripts/embed_chunks.py` overrides it |
 | embedding worker count | — | no knob | the pipeline is single-threaded in-process; `sentence-transformers` owns its own intra-op parallelism. The only levers are `EMBEDDING_BATCH_SIZE` and `EMBEDDING_DEVICE` |

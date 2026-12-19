@@ -57,7 +57,20 @@ class _FakeModel:
 _Factory = Callable[..., _FakeModel]
 
 
-def _install_fake(monkeypatch: pytest.MonkeyPatch, factory: _Factory) -> None:
+def _install_fake(
+    monkeypatch: pytest.MonkeyPatch,
+    factory: _Factory,
+    *,
+    events: list[str] | None = None,
+) -> None:
+    def fake_register() -> None:
+        if events is not None:
+            events.append("register_new_impl")
+
+    monkeypatch.setattr(
+        "infrastructure.rag.sentence_transformer_embedder.register_new_impl",
+        fake_register,
+    )
     monkeypatch.setitem(
         sys.modules,
         "sentence_transformers",
@@ -88,10 +101,12 @@ def test_loads_the_pinned_model_and_embeds_normalised(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     created: list[_FakeModel] = []
+    events: list[str] = []
 
     def factory(
         model_id: str, *, revision: str, trust_remote_code: bool, device: str | None
     ) -> _FakeModel:
+        events.append("SentenceTransformer")
         model = _FakeModel(
             model_id,
             revision=revision,
@@ -101,14 +116,15 @@ def test_loads_the_pinned_model_and_embeds_normalised(
         created.append(model)
         return model
 
-    _install_fake(monkeypatch, factory)
+    _install_fake(monkeypatch, factory, events=events)
 
     embedder = SentenceTransformerEmbedder(batch_size=8, device="cpu")
 
+    assert events == ["register_new_impl", "SentenceTransformer"]
     assert created[0].init_kwargs == {
         "model_id": EMBEDDING_MODEL_ID,
         "revision": EMBEDDING_MODEL_REVISION,
-        "trust_remote_code": True,
+        "trust_remote_code": False,
     }
     assert embedder.device == "cpu"
 

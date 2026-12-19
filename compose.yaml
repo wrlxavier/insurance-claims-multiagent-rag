@@ -335,8 +335,11 @@ services:
 
 volumes:
   postgres_data:
-  # Persists the ~1.2GB embedder/reranker model download (docs/EMBEDDINGS.md,
-  # docs/RERANKING.md) across `api`/`worker` restarts.
+  # Persists the ~1.2GB pinned embedder/reranker weights and tokenizers
+  # (docs/EMBEDDINGS.md, docs/RERANKING.md) across `api`/`worker` restarts.
+  # The shared `Alibaba-NLP/new-impl` modelling code (~66 KB) is vendored in
+  # `app/src/infrastructure/rag/_vendored/alibaba_new_impl/`, so containers
+  # load with `trust_remote_code=False` and never download code from the Hub.
   hf_cache:
   langfuse_clickhouse_data:
   langfuse_clickhouse_logs:

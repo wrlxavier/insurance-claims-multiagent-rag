@@ -61,13 +61,13 @@ not incidental.
 | parameters | ~306M | model card |
 | context window | 8192 tokens | `config.json` `max_position_embeddings` |
 | output | single relevance score (`num_labels = 1`) | `config.json` |
-| architecture | `NewForSequenceClassification`, `trust_remote_code` via `Alibaba-NLP/new-impl` | `config.json` `auto_map` — the **same** custom code path as the embedder |
+| architecture | `NewForSequenceClassification`, vendored from `Alibaba-NLP/new-impl@40ced75c` (`trust_remote_code=False`) | registered locally via `new_impl_registry` — the **same** vendored code path as the embedder |
 | revision pinned | `8215cf04918ba6f7b6a62bb44238ce2953d8831c` (2025-07-05) | `reranker_config.RERANKER_MODEL_REVISION` |
 
 **Why this over `BAAI/bge-reranker-v2-m3`** (the other credible multilingual
 option): one family, one paper, one evidence story with the embedder; and the
 `embed` group's `transformers>=4.39,<4.46` / `sentence-transformers>=3.0,<3.5`
-pins **already exist** for exactly this `Alibaba-NLP/new-impl` RoPE code path
+pins **already exist** for exactly this vendored `Alibaba-NLP/new-impl` RoPE code path
 (`config.json` declares `transformers_version 4.39.1`, same as the embedder), so
 the reranker adds **no dependency and no new pin**. `sentence-transformers`
 3.4.1 already ships `CrossEncoder`.
@@ -119,7 +119,7 @@ and `docs/HYBRID_RETRIEVAL.md`'s "zero".
 | `RERANKER_MODEL_ID` | `Alibaba-NLP/gte-multilingual-reranker-base` | determines the scores; `RERANKER_MODEL` in `.env` is the human-facing name, cross-checked against this by a test — the `EMBEDDING_MODEL` arrangement |
 | `RERANKER_MODEL_REVISION` | pinned Hub commit | a re-upload must not change a published number |
 | `RERANKER_MAX_INPUT_TOKENS` | 8192 | truncation length changes what the model sees for a long clause |
-| `RERANKER_TRUST_REMOTE_CODE` | `True` | security-sensitive — never `.env`-flippable, per `EMBEDDING_TRUST_REMOTE_CODE` |
+| `RERANKER_TRUST_REMOTE_CODE` | `False` | security-sensitive — kept `False` via vendored `Alibaba-NLP/new-impl` and never `.env`-flippable, per `EMBEDDING_TRUST_REMOTE_CODE` |
 | `RERANK_CANDIDATE_DEPTH` | `10` (set from the sweep below) | changes the reranked ranking the golden-set numbers are measured on |
 | `RERANK_BATCH_SIZE` (`cross_encoder_reranker.py`) | 1 | pure throughput / memory lever, no effect on scores (padding is attention-masked) — **not** in the fingerprint (the `EMBEDDING_BATCH_SIZE` analog, minus the `.env` promotion since no operator has asked for it). Held at 1: a batch pads to its longest member, and one 8192-token clause already fills the activation budget of the 4 GB dev GPU the scoring pass uses (batch 4 CUDA-OOMs; batch 64 needs >12 GB, past the 14 GB CPU box too). Per-pair cost is the model forward, so 1 barely changes throughput (~45 ms/pair on the GPU) and bounds the peak on any hardware. The reported CPU latency is therefore a batch-1 number — the conservative direction; a batched interactive reranker would do better. M4 picks its own value for its serving hardware. |
 

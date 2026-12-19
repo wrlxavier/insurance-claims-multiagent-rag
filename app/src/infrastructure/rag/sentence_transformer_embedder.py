@@ -26,6 +26,7 @@ from infrastructure.rag.embedding_pipeline import (
     EMBEDDING_BATCH_SIZE,
     _empty_cuda_cache,
 )
+from infrastructure.rag.new_impl_registry import register_new_impl
 
 
 def resolve_embedding_device(device: str | None) -> str | None:
@@ -71,6 +72,7 @@ class SentenceTransformerEmbedder:
                 "`uv run --group embed`) or `uv sync --group embed` first."
             ) from exc
 
+        register_new_impl()
         resolved_device = resolve_embedding_device(device)
         self._batch_size = batch_size
         self._allow_cpu_fallback = (

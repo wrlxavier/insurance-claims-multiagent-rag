@@ -44,7 +44,7 @@ def test_model_contract_constants() -> None:
     assert EMBEDDING_MAX_INPUT_TOKENS == 8192
     assert DISTANCE_METRIC is DistanceMetric.COSINE
     assert NORMALIZE_EMBEDDINGS is True
-    assert EMBEDDING_TRUST_REMOTE_CODE is True
+    assert EMBEDDING_TRUST_REMOTE_CODE is False
 
 
 @pytest.mark.unit
