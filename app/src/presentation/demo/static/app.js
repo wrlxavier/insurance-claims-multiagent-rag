@@ -1,16 +1,14 @@
 // M6-03 local demo UI. Vanilla ES module, no dependencies, no build.
-// Drives the real /v1 assessment API; /demo/api adds the examples, the
-// citation -> full-clause join, and the live pipeline-progress read.
-// UI language: pt-BR. No changes to API contracts or endpoints below.
+// Drives the real /v1 assessment API; /demo/api adds the curated examples,
+// the citation -> full-clause join, and the live pipeline-progress read.
+// UI language: pt-BR. Zero changes to API contracts or endpoints.
 
 const POLL_MS = 2500;
-const PROGRESS_POLL_MS = 3500;
 const MAX_WAIT_MS = 5 * 60 * 1000;
-const AUTOSUBMIT_EXAMPLES = true;
 const RECENTS_KEY = "demo.recents";
 
 // ---------------------------------------------------------------------------
-// tiny DOM helper — children are appended as text unless they are Nodes
+// DOM & SVG helpers — children are appended as text unless they are Nodes
 // ---------------------------------------------------------------------------
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
@@ -29,6 +27,47 @@ function h(tag, props, ...kids) {
   }
   return el;
 }
+
+function svgEl(viewBox, width, height, paths, attrs = {}) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", viewBox);
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [k, v] of Object.entries(attrs)) svg.setAttribute(k, String(v));
+  for (const [tag, pAttrs] of paths) {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(pAttrs)) node.setAttribute(k, String(v));
+    svg.appendChild(node);
+  }
+  return svg;
+}
+
+const iconCheck = (size = 14) =>
+  svgEl("0 0 24 24", size, size, [["polyline", { points: "20 6 9 17 4 12" }]], {
+    "stroke-width": 2.5,
+  });
+
+const iconSkip = (size = 12) =>
+  svgEl("0 0 24 24", size, size, [["line", { x1: "5", y1: "12", x2: "19", y2: "12" }]]);
+
+const iconCopy = (size = 13) =>
+  svgEl("0 0 24 24", size, size, [
+    ["rect", { x: "9", y: "9", width: "13", height: "13", rx: "2", ry: "2" }],
+    ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
+  ]);
+
+const iconChevron = (size = 16) =>
+  svgEl("0 0 24 24", size, size, [["polyline", { points: "6 9 12 15 18 9" }]], {
+    class: "audit-chevron",
+  });
+
 const $ = (sel) => document.querySelector(sel);
 
 function toast(msg) {
@@ -36,9 +75,33 @@ function toast(msg) {
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => (t.hidden = true), 3200);
+  toast._t = setTimeout(() => (t.hidden = true), 2800);
 }
 
+async function copyText(text, label = "ID copiado") {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(label);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      toast(label);
+    } catch {
+      toast("Não foi possível copiar.");
+    }
+    document.body.removeChild(ta);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// API client
+// ---------------------------------------------------------------------------
 class ApiError extends Error {
   constructor(status, code, message, details) {
     super(message || `HTTP ${status}`);
@@ -56,7 +119,7 @@ async function apiFetch(path, opts) {
       ...opts,
     });
   } catch {
-    throw new ApiError(0, "unreachable", "API inacessível — o serviço está no ar?");
+    throw new ApiError(0, "unreachable", "API inacessível — verifique se o serviço está no ar.");
   }
   const bodyText = await res.text();
   let body = null;
@@ -70,16 +133,18 @@ async function apiFetch(path, opts) {
     throw new ApiError(
       res.status,
       e ? e.code : "http_error",
-      e ? e.message : `HTTP ${res.status}`,
+      e ? e.message : `Erro HTTP ${res.status}`,
       e ? e.details : null,
     );
   }
   return body;
 }
 
+const errText = (e) => (e instanceof ApiError ? e.message : String(e));
+
 // ---------------------------------------------------------------------------
-// recents (localStorage) — the /v1 list only returns awaiting_review/decided,
-// so in-flight and failed runs are tracked here to stay reachable.
+// Local recents (localStorage) — preserves in-flight/failed runs and
+// submitted context (policy_ref, narrative excerpt) for progress view.
 // ---------------------------------------------------------------------------
 function recents() {
   try {
@@ -88,19 +153,82 @@ function recents() {
     return [];
   }
 }
-function addRecent(entry) {
+
+function getRecent(assessmentId) {
+  return recents().find((r) => r.assessment_id === assessmentId) || null;
+}
+
+function upsertRecent(entry) {
   try {
+    const existing = getRecent(entry.assessment_id) || {};
+    const merged = {
+      ...existing,
+      ...Object.fromEntries(Object.entries(entry).filter(([, v]) => v !== undefined)),
+      at: entry.at || existing.at || Date.now(),
+    };
     const list = recents().filter((r) => r.assessment_id !== entry.assessment_id);
-    list.unshift({ ...entry, at: Date.now() });
-    localStorage.setItem(RECENTS_KEY, JSON.stringify(list.slice(0, 25)));
+    list.unshift(merged);
+    localStorage.setItem(RECENTS_KEY, JSON.stringify(list.slice(0, 30)));
   } catch {
     /* private mode — ignore */
   }
 }
 
 // ---------------------------------------------------------------------------
-// labels (pt-BR)
+// Centralized pt-BR translation & formatting layer
 // ---------------------------------------------------------------------------
+const STATUS_LABEL = {
+  pending: "Na fila",
+  running: "Em análise",
+  awaiting_review: "Aguardando revisão",
+  decided: "Decidido",
+  failed: "Falha na execução",
+};
+
+const VERDICT_LABEL = {
+  compatible: "Compatível",
+  incompatible: "Incompatível",
+  insufficient_information: "Informação insuficiente",
+};
+
+const CLAUSE_TYPE_LABEL = {
+  coverage: "Cobertura",
+  exclusion: "Exclusão",
+  definition: "Definição",
+  condition: "Condição",
+  procedure: "Procedimento",
+  other: "Cláusula geral",
+};
+
+const DECISION_LABEL = {
+  approve: "Aprovado",
+  edit: "Editado",
+  reject: "Rejeitado",
+};
+
+const SEVERITY_LABEL = {
+  info: "Informativo",
+  attention: "Atenção",
+};
+
+const FLAG_SOURCE_LABEL = {
+  deterministic: "Regra determinística",
+  llm: "Análise semântica",
+};
+
+const CHECK_LABEL = {
+  date_in_future: "Data no futuro",
+  event_date_far_past: "Data muito antiga",
+  amount_non_positive: "Valor não positivo",
+  amount_implausibly_low: "Valor implausivelmente baixo",
+  amount_implausibly_high: "Valor implausivelmente alto",
+  field_contradicts_missing_info_tag: "Campo contradiz pendência informada",
+  product_line_contradicts_event: "Ramo do produto incompatível com o evento",
+  narrative_coherence: "Coerência narrativa",
+  description_event_type_mismatch: "Descrição diverge do tipo de evento",
+  unexpected_vagueness: "Relato com poucos detalhes",
+};
+
 const NODE_LABEL = {
   intake: "Entrada",
   clarification: "Esclarecimento",
@@ -112,20 +240,22 @@ const NODE_LABEL = {
   recommendation: "Recomendação",
   human_review: "Revisão humana",
 };
+
 const ACTION_LABEL = {
-  extract_entities: "entidades extraídas",
-  generate_questions: "perguntas geradas",
-  exhaust_clarification_budget: "orçamento de esclarecimento esgotado",
-  retrieve_clauses: "cláusulas recuperadas",
-  assess: "compatibilidade avaliada",
-  deterministic_checks: "verificações determinísticas",
-  semantic_judgement: "julgamento semântico",
-  flagged: "trecho sinalizado",
-  scan_clean: "varredura limpa",
-  skipped_disabled: "ignorado (desativado)",
-  consolidate: "recomendação consolidada",
-  persist_audit_trail_failed: "falha ao gravar trilha de auditoria",
+  extract_entities: "Entidades extraídas",
+  generate_questions: "Perguntas geradas",
+  exhaust_clarification_budget: "Limite de esclarecimento atingido",
+  retrieve_clauses: "Cláusulas recuperadas",
+  assess: "Compatibilidade avaliada",
+  deterministic_checks: "Verificações determinísticas",
+  semantic_judgement: "Julgamento semântico",
+  flagged: "Trecho sinalizado",
+  scan_clean: "Varredura sem alertas",
+  skipped_disabled: "Ignorado (desativado)",
+  consolidate: "Recomendação consolidada",
+  persist_audit_trail_failed: "Falha ao gravar auditoria",
 };
+
 const MISSING_LABEL = {
   ambito_geografico: "Abrangência geográfica",
   uso_do_veiculo: "Uso do veículo",
@@ -133,14 +263,8 @@ const MISSING_LABEL = {
   valor_franquia_limite: "Valor / franquia / limite",
   tipo_evento_condicao: "Tipo de evento / condição",
 };
-const VERDICT_LABEL = {
-  compatible: "Compatível",
-  incompatible: "Incompatível",
-  insufficient_information: "Informação insuficiente",
-};
-const DECISION_LABEL = { approve: "aprovado", reject: "rejeitado", edit: "editado" };
 
-// the stepper's collapsed view of the graph
+// Collapsed pipeline stages for the progress stepper
 const STAGES = [
   { key: "intake", label: "Entrada", nodes: ["intake"] },
   {
@@ -159,58 +283,231 @@ const STAGES = [
   { key: "review", label: "Revisão humana", nodes: ["human_review"] },
 ];
 
+const POST_CLARIFICATION_NODES = [
+  "retrieval",
+  "compatibility",
+  "consistency",
+  "injection_scan",
+  "recommendation",
+  "human_review",
+];
+
+const DATE_FMT = new Intl.DateTimeFormat("pt-BR", {
+  dateStyle: "short",
+  timeStyle: "medium",
+});
+const DATE_ONLY_FMT = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short" });
+const TIME_ONLY_FMT = new Intl.DateTimeFormat("pt-BR", { timeStyle: "medium" });
+const INT_FMT = new Intl.NumberFormat("pt-BR");
+
+const statusText = (s) => (s == null ? "—" : STATUS_LABEL[s] || s);
 const verdictText = (v) => (v == null ? "—" : VERDICT_LABEL[v] || v);
-const pct = (x) => (x == null ? "—" : `${Math.round(x * 100)}%`);
-const ts = (s) => {
-  if (!s) return "—";
-  const d = new Date(s);
-  return isNaN(d) ? s : d.toLocaleString();
-};
-const truncate = (text, n) => {
-  if (!text) return text;
-  return text.length > n ? text.slice(0, n).trim() + "…" : text;
+const decisionText = (d) => (d == null ? "—" : DECISION_LABEL[d] || d);
+const clauseTypeText = (t) => (t == null ? "Cláusula geral" : CLAUSE_TYPE_LABEL[t] || t);
+const severityText = (s) => (s == null ? "Informativo" : SEVERITY_LABEL[s] || s);
+const flagSourceText = (s) => (s == null ? "—" : FLAG_SOURCE_LABEL[s] || s);
+const checkText = (c) => {
+  if (!c) return "Verificação";
+  if (CHECK_LABEL[c]) return CHECK_LABEL[c];
+  const clean = String(c).replace(/_/g, " ").trim();
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
 };
 
+function actionText(action) {
+  if (!action) return "—";
+  if (ACTION_LABEL[action]) return ACTION_LABEL[action];
+  if (action.startsWith("human_decision:")) {
+    const rawDec = action.slice("human_decision:".length);
+    return `Decisão humana: ${decisionText(rawDec)}`;
+  }
+  return action.replace(/_/g, " ");
+}
+
+function formatDateTime(value) {
+  if (value == null || value === "") return "—";
+  const d = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(d.getTime()) ? String(value) : DATE_FMT.format(d);
+}
+
+const formatInt = (n) => (n == null ? "—" : INT_FMT.format(n));
+const pct = (x) => (x == null ? "—" : `${Math.round(x * 100)}%`);
+const shortId = (id) => (!id ? "—" : id.length > 10 ? `${id.slice(0, 8)}…` : id);
+
+function truncate(text, n) {
+  if (!text) return "";
+  return text.length > n ? `${text.slice(0, n).trim()}…` : text;
+}
+
+// Light display sanitization so isolated raw API tokens inside model prose
+// never leak in English (does not mutate stored data).
+function sanitizeProse(text) {
+  if (!text) return "—";
+  return String(text)
+    .replace(
+      /\b(veredito|veredicto|verdict|resultado|status)\s*:\s*`?(compatible|incompatible|insufficient_information|awaiting_review|running|pending|decided)`?/gi,
+      (_, label, token) => {
+        const key = token.toLowerCase();
+        const translated = VERDICT_LABEL[key] || STATUS_LABEL[key] || token;
+        const cleanLabel = label.toLowerCase() === "verdict" ? "Veredito" : label;
+        return `${cleanLabel}: ${translated}`;
+      },
+    )
+    .replace(/`?\binsufficient_information\b`?/gi, "Informação insuficiente")
+    .replace(/`?\bawaiting_review\b`?/gi, "Aguardando revisão");
+}
+
+// Clean automated-test phrasing ("Esperado: ...") from example card descriptions
+function cleanExampleNote(note) {
+  if (!note) return "";
+  let s = String(note).trim();
+  // "... simples. Esperado: compatível, com base na cláusula..." -> "... simples, com base na cláusula..."
+  s = s.replace(
+    /\.\s*Esperado:\s*(?:compatível|incompatível|informação insuficiente),\s*/gi,
+    ", ",
+  );
+  // "... proibido. Esperado: incompatível — uma cláusula..." -> "... proibido — uma cláusula..."
+  s = s.replace(
+    /\.\s*Esperado:\s*(?:compatível|incompatível|informação insuficiente)\s*(?:—|–|-)\s*/gi,
+    " — ",
+  );
+  // Trailing "Esperado: compatível." / "Esperado: informação insuficiente (...)."
+  s = s.replace(
+    /\s*Esperado:\s*(?:compatível|incompatível|informação insuficiente)[^.]*\.?\s*$/gi,
+    "",
+  );
+  s = s.trim();
+  if (s && !/[.!?]$/.test(s)) s += ".";
+  return s;
+}
+
+function copyableId(id) {
+  return h(
+    "span",
+    { class: "id-chip", title: id },
+    h("span", {}, shortId(id)),
+    h(
+      "button",
+      {
+        type: "button",
+        class: "copy-btn",
+        title: `Copiar ID completo (${id})`,
+        "aria-label": "Copiar ID completo",
+        onclick: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          copyText(id, "ID da avaliação copiado");
+        },
+      },
+      iconCopy(13),
+    ),
+  );
+}
+
 // ---------------------------------------------------------------------------
-// clause modal (full text pop-up, replaces inline expansion)
+// Modal (reused for Full Clause text and Audit JSON payload inspection)
 // ---------------------------------------------------------------------------
-function openClauseModal(title, text) {
-  $("#modal-title").textContent = title || "Cláusula completa";
-  $("#modal-body").textContent = text || "(vazio)";
+function openModal({ title, subtitle, text, isJson = false }) {
+  $("#modal-title").textContent = title || "Detalhes";
+  const subEl = $("#modal-subtitle");
+  if (subtitle) {
+    subEl.textContent = subtitle;
+    subEl.hidden = false;
+  } else {
+    subEl.textContent = "";
+    subEl.hidden = true;
+  }
+
+  const bodyEl = $("#modal-body");
+  if (isJson) {
+    const pre = h("pre", { class: "audit-payload-pre", lang: "pt-BR" }, text || "{}");
+    const copyRow = h(
+      "div",
+      { class: "row-between", style: "margin-bottom:10px" },
+      h("span", { class: "faint", style: "font-size:12px" }, "Payload JSON registrado na auditoria"),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "btn btn--sm",
+          onclick: () => copyText(text || "{}", "JSON copiado"),
+        },
+        iconCopy(13),
+        "Copiar JSON",
+      ),
+    );
+    bodyEl.replaceChildren(copyRow, pre);
+  } else {
+    bodyEl.textContent = text || "(vazio)";
+  }
   $("#modal-backdrop").hidden = false;
 }
-function closeClauseModal() {
+
+function closeModal() {
   $("#modal-backdrop").hidden = true;
 }
+
 function setupModal() {
   const backdrop = $("#modal-backdrop");
-  $("#modal-close").addEventListener("click", closeClauseModal);
+  $("#modal-close").addEventListener("click", closeModal);
   backdrop.addEventListener("click", (e) => {
-    if (e.target === backdrop) closeClauseModal();
+    if (e.target === backdrop) closeModal();
   });
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeClauseModal();
+    if (e.key === "Escape") closeModal();
   });
 }
 setupModal();
 
 // ---------------------------------------------------------------------------
-// relevance donut
+// Shared UI building blocks
 // ---------------------------------------------------------------------------
-function relevanceDonut(score) {
-  const p = Math.round((score || 0) * 100);
+function breadcrumb(items) {
+  const nav = h("nav", { class: "breadcrumb", "aria-label": "Navegação estrutural" });
+  items.forEach((item, idx) => {
+    if (idx > 0) nav.append(h("span", { class: "breadcrumb-sep", "aria-hidden": "true" }, "/"));
+    if (item.href) {
+      nav.append(h("a", { href: item.href }, item.label));
+    } else {
+      nav.append(h("span", { class: "breadcrumb-current" }, item.label));
+    }
+  });
+  return nav;
+}
+
+function banner(kind, msg, onRetry) {
   return h(
     "div",
-    {
-      class: "donut",
-      style: `background:conic-gradient(var(--accent) ${p}%, var(--border) 0)`,
-    },
-    h("div", { class: "donut-hole" }, h("span", {}, `${p}%`)),
+    { class: `banner banner--${kind}` },
+    msg,
+    onRetry ? " " : null,
+    onRetry
+      ? h(
+          "a",
+          {
+            href: "#",
+            style: "font-weight:600;margin-left:6px",
+            onclick: (e) => {
+              e.preventDefault();
+              onRetry();
+            },
+          },
+          "Tentar novamente",
+        )
+      : null,
   );
 }
 
+function updateNavActive(activeKey) {
+  document.querySelectorAll(".topnav a[data-nav]").forEach((a) => {
+    const match = a.dataset.nav === activeKey;
+    a.classList.toggle("is-active", match);
+    if (match) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
+}
+
 // ---------------------------------------------------------------------------
-// router
+// Router
 // ---------------------------------------------------------------------------
 const view = () => $("#view");
 let teardown = null;
@@ -223,55 +520,44 @@ function render(node) {
   view().replaceChildren(node);
 }
 
-function banner(kind, msg, onRetry) {
-  return h(
-    "div",
-    { class: `banner banner--${kind}` },
-    msg,
-    onRetry ? " " : null,
-    onRetry
-      ? h("a", { href: "#", onclick: (e) => (e.preventDefault(), onRetry()) }, "Repetir")
-      : null,
-  );
-}
-
 async function route() {
   const hash = location.hash || "#/";
   const m = hash.match(/^#\/a\/([^/]+)/);
   try {
-    if (m) await viewAssessment(decodeURIComponent(m[1]));
-    else if (hash.startsWith("#/history")) await viewHistory();
-    else await viewIntake();
+    if (m) {
+      updateNavActive("history");
+      await viewAssessment(decodeURIComponent(m[1]));
+    } else if (hash.startsWith("#/history")) {
+      updateNavActive("history");
+      await viewHistory();
+    } else {
+      updateNavActive("intake");
+      await viewIntake();
+    }
   } catch (err) {
     render(h("div", {}, banner("error", errText(err), route)));
   }
 }
-const errText = (e) =>
-  e instanceof ApiError ? `${e.message}${e.code ? ` (${e.code})` : ""}` : String(e);
 
 window.addEventListener("hashchange", route);
 window.addEventListener("DOMContentLoaded", route);
 
 // ===========================================================================
-// view: intake
+// VIEW 1: Home / Nova avaliação (2-column asymmetric workspace)
 // ===========================================================================
 async function viewIntake() {
   const wrap = h("div", {});
   render(wrap);
 
-  wrap.append(
-    h("h1", {}, "Avaliar um sinistro"),
-    h(
-      "p",
-      { class: "lead" },
-      "Cole o relato do reclamante, informe o produto registrado ao qual o sinistro está " +
-        "vinculado e execute a avaliação. Ou comece a partir de um dos exemplos prontos abaixo.",
-    ),
-  );
-
-  const form = h(
+  const formCard = h(
     "form",
-    { class: "card", onsubmit: (e) => (e.preventDefault(), submit()) },
+    {
+      class: "card",
+      onsubmit: (e) => {
+        e.preventDefault();
+        submit();
+      },
+    },
     h(
       "div",
       { class: "field" },
@@ -279,84 +565,139 @@ async function viewIntake() {
       h("textarea", {
         id: "raw",
         lang: "pt-BR",
-        rows: "7",
+        rows: "8",
         required: "required",
-        placeholder: "Ao dar ré na garagem bati a traseira do carro no portão…",
+        placeholder:
+          "Descreva o ocorrido com data aproximada, circunstâncias do evento e danos verificados…",
       }),
     ),
     h(
       "div",
-      { class: "row" },
+      { class: "form-row-2" },
       h(
         "div",
-        { class: "field", style: "flex:1;min-width:220px" },
+        { class: "field" },
         h("label", { for: "policy" }, "Processo SUSEP"),
         h("input", {
           id: "policy",
           type: "text",
+          class: "input-mono",
           required: "required",
           placeholder: "15414.610650/2024-59",
         }),
-        h(
-          "div",
-          { class: "field-hint" },
-          "O produto registrado ao qual o sinistro está vinculado.",
-        ),
+        h("div", { class: "field-hint" }, "Produto registrado ao qual o sinistro está vinculado."),
       ),
       h(
         "div",
-        { class: "field", style: "flex:1;min-width:180px" },
+        { class: "field" },
         h("label", { for: "cid" }, "ID do sinistro (opcional)"),
-        h("input", { id: "cid", type: "text", placeholder: "automático" }),
+        h("input", {
+          id: "cid",
+          type: "text",
+          class: "input-mono",
+          placeholder: "Gerado automaticamente",
+        }),
+        h("div", { class: "field-hint" }, "Identificador interno para localizar no histórico."),
       ),
     ),
     h(
       "div",
-      { class: "btn-row" },
+      { class: "intake-form-footer" },
       h("button", { type: "submit", class: "btn btn--primary" }, "Executar avaliação"),
+      h("span", { class: "intake-eta" }, "Execução típica do pipeline: 1 a 4 minutos"),
     ),
-    h("div", { id: "form-msg" }),
+    h("div", { id: "form-msg", style: "margin-top:14px" }),
   );
-  wrap.append(form);
 
-  const exWrap = h("div", { class: "section" }, h("h2", {}, "Exemplos"));
-  wrap.append(exWrap);
-  try {
-    const examples = await apiFetch("/demo/api/examples");
-    const grid = h("div", { class: "examples" });
-    for (const ex of examples) grid.append(exampleCard(ex));
-    exWrap.append(
+  const leftCol = h(
+    "section",
+    {},
+    h(
+      "div",
+      { class: "page-header" },
+      h("h1", {}, "Avaliar um sinistro"),
       h(
         "p",
-        { class: "muted", style: "font-size:13px" },
-        "Selecionados do conjunto sintético de sinistros do projeto. Os veredictos indicam o " +
-          "que cada execução deveria alcançar — uma execução real é não-determinística. Uma " +
-          "execução completa leva de um a quatro minutos.",
+        { class: "page-subtitle" },
+        "Insira o relato do segurado e o processo SUSEP para analisar a compatibilidade com as condições gerais, ou selecione um exemplo pronto ao lado.",
       ),
-      grid,
-    );
+    ),
+    formCard,
+  );
+
+  const exampleList = h(
+    "div",
+    { class: "example-list" },
+    h("div", { class: "loading-state", style: "padding:16px" }, h("span", { class: "spinner" }), "Carregando exemplos…"),
+  );
+
+  const rightCol = h(
+    "aside",
+    { class: "examples-panel", "aria-label": "Exemplos prontos" },
+    h(
+      "div",
+      { class: "examples-head" },
+      h("h2", {}, "Exemplos prontos"),
+      h(
+        "p",
+        {},
+        "Clique em um sinistro sintético para preencher o formulário ao lado e executar a análise.",
+      ),
+    ),
+    exampleList,
+  );
+
+  wrap.append(h("div", { class: "intake-grid" }, leftCol, rightCol));
+
+  let selectedExampleEl = null;
+
+  try {
+    const examples = await apiFetch("/demo/api/examples");
+    exampleList.replaceChildren(...examples.map((ex) => exampleItem(ex)));
   } catch (err) {
-    exWrap.append(banner("warn", `Não foi possível carregar os exemplos — ${errText(err)}`));
+    exampleList.replaceChildren(
+      h("div", { style: "padding:12px" }, banner("warn", `Não foi possível carregar os exemplos — ${errText(err)}`)),
+    );
   }
 
-  function exampleCard(ex) {
-    return h(
+  function exampleItem(ex) {
+    const verdict = ex.expected_verdict || "insufficient_information";
+    const item = h(
       "button",
       {
         type: "button",
-        class: "example",
+        class: "example-item",
         onclick: () => {
           $("#raw").value = ex.raw_text;
           $("#policy").value = ex.policy_ref || "";
           $("#cid").value = ex.claim_id || "";
-          if (AUTOSUBMIT_EXAMPLES) submit();
-          else $("#raw").focus();
+          $("#form-msg").replaceChildren();
+
+          if (selectedExampleEl) selectedExampleEl.classList.remove("is-selected");
+          item.classList.add("is-selected");
+          selectedExampleEl = item;
+
+          formCard.classList.remove("card--flash");
+          void formCard.offsetWidth; // restart animation cleanly
+          formCard.classList.add("card--flash");
+
+          toast("Exemplo preenchido no formulário");
+          const submitBtn = formCard.querySelector("button[type=submit]");
+          if (submitBtn) submitBtn.focus({ preventScroll: true });
+          if (window.innerWidth <= 960) {
+            formCard.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
         },
       },
-      h("span", { class: `pill pill--${ex.category}` }, verdictText(ex.expected_verdict)),
-      h("h3", {}, ex.label),
-      h("p", {}, ex.note),
+      h(
+        "div",
+        { class: "example-item-top" },
+        h("span", { class: "example-item-title" }, ex.label),
+        h("span", { class: `pill pill--${verdict}` }, verdictText(verdict)),
+      ),
+      h("p", { class: "example-item-desc" }, cleanExampleNote(ex.note)),
     );
+    return item;
   }
 
   async function submit() {
@@ -366,14 +707,15 @@ async function viewIntake() {
     const msg = $("#form-msg");
     msg.replaceChildren();
     if (!raw) {
-      msg.append(banner("error", "O relato é obrigatório."));
+      msg.append(banner("error", "O relato do sinistro é obrigatório."));
       return;
     }
     if (!policy) {
-      msg.append(banner("error", "O processo SUSEP é obrigatório."));
+      msg.append(banner("error", "O número do processo SUSEP é obrigatório."));
       return;
     }
-    const btn = form.querySelector("button[type=submit]");
+
+    const btn = formCard.querySelector("button[type=submit]");
     btn.disabled = true;
     btn.textContent = "Enviando…";
     try {
@@ -383,10 +725,13 @@ async function viewIntake() {
         method: "POST",
         body: JSON.stringify(body),
       });
-      addRecent({
+      upsertRecent({
         assessment_id: res.assessment_id,
         claim_id: cid || "(gerado)",
-        status: "pending",
+        status: res.status || "pending",
+        policy_ref: policy,
+        raw_preview: truncate(raw, 280),
+        at: Date.now(),
       });
       location.hash = `#/a/${encodeURIComponent(res.assessment_id)}`;
     } catch (err) {
@@ -398,12 +743,15 @@ async function viewIntake() {
 }
 
 // ===========================================================================
-// view: assessment (progress / review / decided / failed)
+// VIEW 2: Assessment lifecycle (progress / failed / awaiting_review / decided)
 // ===========================================================================
 async function viewAssessment(id) {
   const root = h("div", {});
   render(root);
-  root.append(h("div", { class: "row" }, h("span", { class: "spinner" }), " Carregando…"));
+  root.append(
+    breadcrumb([{ label: "← Voltar ao histórico", href: "#/history" }, { label: shortId(id) }]),
+    h("div", { class: "loading-state" }, h("span", { class: "spinner" }), "Carregando avaliação…"),
+  );
 
   let stopped = false;
   let progressAvailable = true;
@@ -421,26 +769,32 @@ async function viewAssessment(id) {
       a = await apiFetch(`/v1/assessments/${encodeURIComponent(id)}`);
     } catch (err) {
       if (err.status === 404) {
-        root.replaceChildren(banner("error", "Nenhuma avaliação com esse id."));
+        root.replaceChildren(
+          breadcrumb([{ label: "← Voltar ao histórico", href: "#/history" }, { label: shortId(id) }]),
+          banner("error", "Nenhuma avaliação encontrada com este identificador."),
+        );
         return;
       }
-      root.replaceChildren(banner("error", errText(err), () => route()));
+      root.replaceChildren(
+        breadcrumb([{ label: "← Voltar ao histórico", href: "#/history" }, { label: shortId(id) }]),
+        banner("error", errText(err), () => route()),
+      );
       scheduleNext();
       return;
     }
-    addRecent({
+
+    upsertRecent({
       assessment_id: id,
       claim_id: a.claim_id,
       status: a.status,
       verdict: a.verdict,
+      policy_ref: a.citations?.[0]?.susep_process || undefined,
     });
 
     if (a.status === "pending" || a.status === "running") {
       if (progressAvailable) {
         try {
-          const p = await apiFetch(
-            `/demo/api/assessments/${encodeURIComponent(id)}/progress`,
-          );
+          const p = await apiFetch(`/demo/api/assessments/${encodeURIComponent(id)}/progress`);
           progress = p;
           if (!p.available) progressAvailable = false;
         } catch {
@@ -450,11 +804,9 @@ async function viewAssessment(id) {
       renderProgress(root, id, a, progress, startedAt);
       scheduleNext();
     } else if (a.status === "failed") {
-      root.replaceChildren(renderFailed(id, a));
-    } else if (a.status === "awaiting_review") {
-      await renderReview(root, id, a);
-    } else if (a.status === "decided") {
-      await renderDecided(root, id, a);
+      renderFailed(root, id, a);
+    } else if (a.status === "awaiting_review" || a.status === "decided") {
+      await renderAssessmentDetail(root, id, a);
     }
   }
 
@@ -470,10 +822,19 @@ async function viewAssessment(id) {
 function stepState(stage, seen, next, status) {
   const done = stage.nodes.some((n) => seen.includes(n));
   const active = stage.nodes.some((n) => next.includes(n));
+  const passedClarification = POST_CLARIFICATION_NODES.some(
+    (n) => seen.includes(n) || next.includes(n),
+  );
+
+  if (stage.conditional) {
+    if (active) return "active";
+    if (done) return "done";
+    if (passedClarification || status === "awaiting_review") return "skipped";
+    return "pending";
+  }
   if (status === "awaiting_review" && stage.key !== "review") return "done";
   if (done && !active) return "done";
   if (active) return "active";
-  if (stage.conditional && seen.length && !done) return "skipped";
   return "pending";
 }
 
@@ -482,10 +843,12 @@ function renderProgress(root, id, a, progress, startedAt) {
   const next = (progress && progress.next_nodes) || [];
   const elapsed = Math.round((Date.now() - startedAt) / 1000);
   const over = Date.now() - startedAt > MAX_WAIT_MS;
+  const local = getRecent(id);
 
-  const dots = [];
+  const stepNodes = [];
   let activeIdx = -1;
   let lastResolvedIdx = -1;
+
   STAGES.forEach((stage, i) => {
     const st = progress
       ? stepState(stage, seen, next, a.status)
@@ -494,9 +857,30 @@ function renderProgress(root, id, a, progress, startedAt) {
           ? "active"
           : "pending"
         : "pending";
+
     if (st === "active" && activeIdx === -1) activeIdx = i;
     if (st === "done" || st === "skipped") lastResolvedIdx = i;
-    dots.push(h("div", { class: `step step--${st}` }, h("span", { class: "step-dot" }), h("span", { class: "step-label" }, stage.label)));
+
+    const circleContent =
+      st === "done"
+        ? iconCheck(14)
+        : st === "skipped"
+          ? iconSkip(12)
+          : st === "active"
+            ? h("span", {
+                style: "width:8px;height:8px;border-radius:9999px;background:#fff;display:block",
+              })
+            : null;
+
+    stepNodes.push(
+      h(
+        "div",
+        { class: `step step--${st}` },
+        h("div", { class: "step-node", "aria-hidden": "true" }, circleContent),
+        h("span", { class: "step-label" }, stage.label),
+        st === "skipped" ? h("span", { class: "step-sub" }, "Pulado") : null,
+      ),
+    );
   });
 
   let fraction;
@@ -508,98 +892,173 @@ function renderProgress(root, id, a, progress, startedAt) {
 
   const pipeline = h(
     "div",
-    { class: "pipeline" },
-    h("div", { class: "pipeline-line-bg" }),
-    h("div", {
-      class: "pipeline-line-fill",
-      style: `width:calc((100% - 76px) * ${fraction})`,
-    }),
-    h("div", { class: "pipeline-dots" }, ...dots),
+    { class: "pipeline", style: `--progress:${fraction}` },
+    h("div", { class: "pipeline-track" }),
+    h("div", { class: "pipeline-fill" }),
+    h("div", { class: "pipeline-steps" }, ...stepNodes),
   );
 
   const clarNote =
-    progress && seen.includes("clarification")
+    progress && (seen.includes("clarification") || next.includes("clarification"))
       ? h(
           "p",
-          { class: "muted", style: "font-size:13px" },
-          "O sinistro está com informações pendentes — o ciclo de esclarecimento está em " +
-            "andamento.",
+          { class: "muted", style: "font-size:13px;margin:16px 0 0" },
+          "O sinistro possui informações pendentes — o ciclo de esclarecimento está em andamento.",
         )
       : null;
 
-  root.replaceChildren(
+  const mainCard = h(
+    "div",
+    { class: "card" },
     h(
       "div",
-      { class: "card" },
+      { class: "row-between" },
       h(
         "div",
-        { class: "card-title" },
-        h("h2", {}, "Avaliando…"),
+        {},
+        h("h2", {}, "Avaliando sinistro…"),
         h(
-          "span",
-          { class: "elapsed" },
-          h("span", { class: "spinner" }),
-          `  ${elapsed}s decorridos`,
+          "div",
+          { class: "progress-meta" },
+          h("span", { class: "mono", style: "font-weight:600;color:var(--text)" }, a.claim_id),
+          h("span", { class: `pill pill--${a.status}` }, statusText(a.status)),
+          copyableId(id),
         ),
       ),
       h(
-        "p",
-        { class: "muted" },
-        `Sinistro ${a.claim_id} · status: ${a.status}` +
-          (progress && !progress.available
-            ? " · visão ao vivo do pipeline indisponível — mostrando um cronômetro"
-            : ""),
+        "span",
+        { class: "elapsed" },
+        h("span", { class: "spinner" }),
+        `${elapsed}s decorridos`,
       ),
-      pipeline,
-      clarNote,
-      over
-        ? banner(
-            "warn",
-            "Esta execução já passa de cinco minutos. Ainda pode terminar — a consulta " +
-              "continua, com menos frequência.",
-          )
-        : null,
     ),
-    backLink(),
+    progress && !progress.available
+      ? h(
+          "p",
+          { class: "faint", style: "font-size:12.5px;margin:12px 0 0" },
+          "Acompanhamento em tempo real das etapas indisponível — aguardando conclusão da análise.",
+        )
+      : null,
+    pipeline,
+    clarNote,
+    over
+      ? h(
+          "div",
+          { style: "margin-top:16px" },
+          banner(
+            "warn",
+            "Esta execução já passa de cinco minutos. O acompanhamento continua em intervalos maiores até a conclusão.",
+          ),
+        )
+      : null,
+  );
+
+  // Secondary context card below the stepper so the screen has meaningful context
+  const contextItems = [];
+  if (local && local.policy_ref) {
+    contextItems.push(
+      h(
+        "div",
+        { class: "row", style: "gap:8px;font-size:13px" },
+        h("span", { class: "faint" }, "Processo SUSEP:"),
+        h("span", { class: "mono", style: "font-weight:600;color:var(--text)" }, local.policy_ref),
+      ),
+    );
+  }
+  if (local && local.raw_preview) {
+    contextItems.push(h("p", { class: "progress-excerpt", lang: "pt-BR" }, local.raw_preview));
+  }
+  const contextCard = contextItems.length
+    ? h(
+        "div",
+        { class: "card card--subtle progress-context" },
+        h("div", { class: "card-title-sm" }, "Contexto submetido"),
+        ...contextItems,
+      )
+    : h(
+        "div",
+        { class: "card card--subtle progress-context" },
+        h("div", { class: "card-title-sm" }, "Andamento"),
+        h(
+          "p",
+          { class: "muted", style: "margin:0;font-size:13px" },
+          "O pipeline extrai entidades do relato, consulta as cláusulas registradas na SUSEP, verifica consistência e prepara o parecer fundamentado para revisão humana.",
+        ),
+      );
+
+  root.replaceChildren(
+    breadcrumb([
+      { label: "Histórico", href: "#/history" },
+      { label: a.claim_id || shortId(id) },
+    ]),
+    h("div", { class: "progress-wrap" }, mainCard, contextCard),
   );
 }
 
-function renderFailed(id, a) {
-  return h(
-    "div",
-    {},
+function renderFailed(root, id, a) {
+  root.replaceChildren(
+    breadcrumb([
+      { label: "Histórico", href: "#/history" },
+      { label: a.claim_id || shortId(id) },
+    ]),
     h(
       "div",
-      { class: "card" },
-      h("h2", {}, "A execução falhou"),
-      h("p", { class: "muted" }, `Sinistro ${a.claim_id}`),
-      banner("error", a.error || "Nenhuma causa registrada."),
-      h(
-        "p",
-        { class: "muted", style: "font-size:13px" },
-        "Uma falha real vale a pena mostrar. Cerca de um sinistro em dez falha na entrada " +
-          "quando o modelo rápido retorna uma saída estruturada vazia — repetir a execução " +
-          "geralmente funciona.",
-      ),
-      h("a", { class: "btn btn--sm", href: "#/" }, "Recomeçar"),
-    ),
-    backLink(),
-  );
-}
-
-// --- review ---------------------------------------------------------------
-async function renderReview(root, id, a) {
-  const ctxById = await clauseContext(a.citations);
-  const body = h("div", {});
-
-  body.append(verdictBanner(a));
-
-  if (a.missing_information && a.missing_information.length) {
-    body.append(
+      { class: "progress-wrap" },
       h(
         "div",
         { class: "card" },
-        h("h3", {}, "Informações pendentes"),
+        h(
+          "div",
+          { class: "card-header" },
+          h("h2", {}, "Falha na execução"),
+          h("span", { class: "pill pill--failed" }, statusText("failed")),
+        ),
+        h(
+          "div",
+          { class: "progress-meta", style: "margin-bottom:14px" },
+          h("span", { class: "mono", style: "font-weight:600;color:var(--text)" }, a.claim_id),
+          copyableId(id),
+          h("span", { class: "mono" }, formatDateTime(a.created_at)),
+        ),
+        banner("error", a.error || "Nenhuma causa detalhada foi registrada."),
+        h(
+          "p",
+          { class: "muted", style: "font-size:13px" },
+          "Falhas pontuais podem ocorrer quando o modelo rápido retorna uma saída estruturada vazia na etapa de entrada. Executar novamente costuma concluir normalmente.",
+        ),
+        h(
+          "div",
+          { class: "btn-row" },
+          h("a", { class: "btn btn--primary btn--sm", href: "#/" }, "Nova avaliação"),
+          h("a", { class: "btn btn--sm", href: "#/history" }, "Voltar ao histórico"),
+        ),
+      ),
+    ),
+  );
+}
+
+// ===========================================================================
+// Assessment Detail & Decision (awaiting_review & decided — 2-column sticky)
+// ===========================================================================
+async function renderAssessmentDetail(root, id, a) {
+  const ctxById = await clauseContext(a.citations);
+  const local = getRecent(id);
+  const susepProcess =
+    a.citations?.[0]?.susep_process ||
+    Object.values(ctxById)[0]?.susep_process ||
+    local?.policy_ref ||
+    null;
+
+  // --- Left Column (~64%): Analysis, Evidence & Collapsible Audit ----------
+  const leftCol = h("div", { class: "detail-main" });
+
+  // 1. Missing information (if any)
+  if (a.missing_information && a.missing_information.length) {
+    leftCol.append(
+      h(
+        "div",
+        { class: "card" },
+        h("h3", { style: "margin-bottom:10px" }, "Informações pendentes"),
         h(
           "div",
           { class: "row" },
@@ -609,47 +1068,81 @@ async function renderReview(root, id, a) {
           ? h(
               "p",
               { class: "muted", style: "margin:12px 0 0;font-size:13px" },
-              "O ciclo de esclarecimento solicitou esta informação e a resposta nunca " +
-                "chegou — a execução foi encerrada como informação insuficiente.",
+              "O ciclo de esclarecimento solicitou estas informações sem retorno — a análise foi encerrada como informação insuficiente.",
             )
           : null,
       ),
     );
   }
 
-  body.append(
+  // 2. Parecer card (Justificativa + Ação recomendada)
+  leftCol.append(
     h(
       "div",
       { class: "card" },
-      h("h3", {}, "Justificativa"),
-      h("p", { lang: "pt-BR" }, a.reasoning || "—"),
+      h("div", { class: "card-title-sm" }, "Parecer do sistema"),
+      h("h3", { style: "margin-bottom:8px" }, "Justificativa"),
+      h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(a.reasoning)),
       h("div", { class: "hr" }),
-      h("h3", {}, "Ação recomendada"),
-      h("p", { lang: "pt-BR", style: "margin:0" }, a.recommended_action || "—"),
+      h("h3", { style: "margin-bottom:8px" }, "Ação recomendada"),
+      h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(a.recommended_action)),
     ),
   );
 
+  // 3. Analyst revision (only when decided with an edited assessment)
+  if (a.status === "decided" && a.decision && a.decision.edited_assessment) {
+    const ed = a.decision.edited_assessment;
+    leftCol.append(
+      h(
+        "div",
+        { class: "card revision-card" },
+        h(
+          "div",
+          { class: "card-header" },
+          h("h3", {}, "Parecer revisado pelo analista"),
+          h(
+            "div",
+            { class: "row", style: "gap:8px" },
+            h("span", { class: `pill pill--${ed.verdict}` }, verdictText(ed.verdict)),
+            h("span", { class: "mono faint", style: "font-size:12px" }, `Confiança ${pct(ed.confidence)}`),
+          ),
+        ),
+        h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(ed.reasoning)),
+        ed.recommended_action
+          ? h(
+              "div",
+              {},
+              h("div", { class: "hr" }),
+              h("div", { class: "card-title-sm" }, "Ação recomendada (revisada)"),
+              h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(ed.recommended_action)),
+            )
+          : null,
+      ),
+    );
+  }
+
+  // 4. Consistency flags (if any)
   if (a.consistency_flags && a.consistency_flags.length) {
-    body.append(
+    leftCol.append(
       h(
         "div",
         { class: "card" },
-        h("h3", {}, `Alertas de consistência (${a.consistency_flags.length})`),
+        h("h3", { style: "margin-bottom:12px" }, `Alertas de consistência (${a.consistency_flags.length})`),
         h(
           "div",
           { class: "stack" },
           ...a.consistency_flags.map((f) =>
             h(
               "div",
-              {},
+              { class: "flag-item" },
               h(
                 "div",
-                { class: "row" },
-                h("span", { class: `pill pill--${f.severity}` }, f.severity),
-                h("b", { style: "font-size:13.5px" }, f.check),
-                h("span", { class: "pill pill--ghost" }, f.source),
+                { class: "flag-head" },
+                h("span", { class: `pill pill--${f.severity}` }, severityText(f.severity)),
+                h("span", { class: "flag-title" }, checkText(f.check)),
+                h("span", { class: "pill pill--ghost" }, flagSourceText(f.source)),
               ),
-              h("p", { lang: "pt-BR", class: "muted", style: "margin:6px 0 0;font-size:13.5px" }, f.detail),
+              h("p", { class: "flag-detail", lang: "pt-BR" }, sanitizeProse(f.detail)),
             ),
           ),
         ),
@@ -657,21 +1150,92 @@ async function renderReview(root, id, a) {
     );
   }
 
-  body.append(citationsCard(a.citations, ctxById));
-  body.append(checkpointCard(id, a, ctxById));
-  body.append(backLink());
-  root.replaceChildren(body);
+  // 5. Citations
+  leftCol.append(citationsCard(a.citations, ctxById));
+
+  // 6. Collapsible Audit Trail (on decided runs)
+  if (a.status === "decided") {
+    const auditHost = h("div", {});
+    leftCol.append(auditHost);
+    loadAuditAccordion(auditHost, id);
+  }
+
+  // --- Right Column (~36%, sticky): Verdict Summary & Human Action ---------
+  const rightCol = h(
+    "aside",
+    { class: "detail-rail" },
+    verdictSummaryCard(id, a, susepProcess),
+    a.status === "awaiting_review" ? checkpointCard(id, a) : decisionSummaryCard(a.decision),
+  );
+
+  root.replaceChildren(
+    breadcrumb([
+      { label: "Histórico", href: "#/history" },
+      { label: a.claim_id || shortId(id) },
+    ]),
+    h("div", { class: "detail-grid" }, leftCol, rightCol),
+  );
 }
 
-function verdictBanner(a) {
+function verdictSummaryCard(id, a, susepProcess) {
   const confPct = Math.round((a.confidence || 0) * 100);
+  const verdictKey = a.verdict || "neutral";
+
+  const metaItems = [
+    h(
+      "div",
+      { class: "meta-item" },
+      h("span", { class: "meta-key" }, "Sinistro"),
+      h("span", { class: "meta-val mono" }, a.claim_id || "—"),
+    ),
+    h(
+      "div",
+      { class: "meta-item" },
+      h("span", { class: "meta-key" }, "Avaliação"),
+      copyableId(id),
+    ),
+  ];
+
+  if (susepProcess) {
+    metaItems.push(
+      h(
+        "div",
+        { class: "meta-item" },
+        h("span", { class: "meta-key" }, "Processo SUSEP"),
+        h("span", { class: "meta-val mono" }, susepProcess),
+      ),
+    );
+  }
+
+  metaItems.push(
+    h(
+      "div",
+      { class: "meta-item" },
+      h("span", { class: "meta-key" }, "Situação"),
+      h("span", { class: `pill pill--${a.status}` }, statusText(a.status)),
+    ),
+    h(
+      "div",
+      { class: "meta-item" },
+      h("span", { class: "meta-key" }, "Registrado em"),
+      h("span", { class: "meta-val mono" }, formatDateTime(a.created_at)),
+    ),
+  );
+
   return h(
     "div",
-    { class: "verdict" },
+    { class: "card" },
+    h("div", { class: "card-title-sm" }, "Resumo do veredito"),
     h(
-      "span",
-      { class: `pill pill--${a.verdict || "neutral"}`, style: "font-size:15px;padding:8px 18px" },
-      verdictText(a.verdict),
+      "div",
+      { class: "verdict-card-head" },
+      h("span", { class: `pill pill--lg pill--${verdictKey}` }, verdictText(a.verdict)),
+      h(
+        "span",
+        { class: `pill pill--${a.is_grounded ? "compatible" : "neutral"}` },
+        a.is_grounded ? iconCheck(12) : null,
+        a.is_grounded ? "Fundamentado" : "Sem citações",
+      ),
     ),
     h(
       "div",
@@ -682,67 +1246,103 @@ function verdictBanner(a) {
         h("span", { class: "meter-label" }, "Confiança"),
         h("span", { class: "meter-value" }, `${confPct}%`),
       ),
-      h("div", { class: "meter-track" }, h("div", { class: "meter-fill", style: `width:${confPct}%` })),
+      h(
+        "div",
+        { class: "meter-track" },
+        h("div", {
+          class: `meter-fill meter-fill--${verdictKey}`,
+          style: `width:${confPct}%`,
+        }),
+      ),
     ),
-    h(
-      "span",
-      { class: `pill pill--${a.is_grounded ? "accent" : "ghost"}` },
-      a.is_grounded ? "fundamentado" : "sem citações",
-    ),
+    h("div", { class: "meta-list" }, ...metaItems),
+  );
+}
+
+function relevanceIndicator(c) {
+  if (c.retrieval_source === "exclusion_co_retrieval") {
+    return h("span", { class: "pill pill--clause-exclusion" }, "Exclusão co-recuperada");
+  }
+  if (c.relevance_score == null) {
+    return h("span", { class: "relevance-pill" }, "Relevância —");
+  }
+  const p = Math.round(c.relevance_score * 100);
+  return h(
+    "span",
+    { class: "relevance-pill", title: `Score de relevância: ${p}%` },
+    h("span", {
+      class: "relevance-ring",
+      style: `background:conic-gradient(var(--accent) ${p}%, var(--border) 0)`,
+    }),
+    h("span", {}, "Relevância"),
+    h("span", { class: "relevance-score" }, `${p}%`),
   );
 }
 
 function citationsCard(citations, ctxById) {
+  const count = (citations || []).length;
   const card = h(
     "div",
     { class: "card" },
-    h("h3", {}, `Citações (${(citations || []).length})`),
+    h("h3", { style: "margin-bottom:14px" }, `Citações (${count})`),
   );
-  if (!citations || !citations.length) {
+
+  if (!count) {
     card.append(
       h(
         "p",
-        { class: "muted", style: "margin:0" },
-        "Esta avaliação não cita nenhuma cláusula — o sistema se absteve.",
+        { class: "muted", style: "margin:0;font-size:13.5px" },
+        "Esta avaliação não citou nenhuma cláusula — o sistema absteve-se por falta de contexto suficiente.",
       ),
     );
     return card;
   }
+
   const indexMissing = citations.some((c) => !ctxById[c.clause_id]);
+
   for (const c of citations) {
     const ctx = ctxById[c.clause_id];
-    const src = ctx
+    const pageSpan = ctx
+      ? ctx.page_start === ctx.page_end
+        ? `p. ${ctx.page_start}`
+        : `pp. ${ctx.page_start}–${ctx.page_end}`
+      : null;
+
+    const meta = ctx
       ? h(
           "div",
-          { class: "citation-src" },
-          h("b", {}, ctx.insurer),
-          ` · ${ctx.product_line} · SUSEP ${ctx.susep_process} · ${ctx.filing_year}`,
-          h("br"),
-          ctx.title ? h("span", { lang: "pt-BR" }, ctx.title) : `cláusula ${c.clause_id}`,
-          `  ·  p. ${
-            ctx.page_start === ctx.page_end ? ctx.page_start : `${ctx.page_start}–${ctx.page_end}`
-          }`,
+          { class: "citation-meta" },
+          h("strong", {}, ctx.insurer),
+          ` · ${ctx.product_line} · `,
+          h("span", { class: "mono" }, `SUSEP ${ctx.susep_process}`),
+          ` · ${ctx.filing_year} · `,
+          h("span", { class: "mono" }, pageSpan),
+          h(
+            "span",
+            { class: "citation-clause-title", lang: "pt-BR" },
+            ctx.title || `Cláusula ${c.clause_id}`,
+          ),
         )
       : h(
           "div",
-          { class: "citation-src" },
-          `SUSEP ${c.susep_process} · documento ${c.document_id} · cláusula ${c.clause_id}`,
+          { class: "citation-meta" },
+          h("span", { class: "mono" }, `SUSEP ${c.susep_process}`),
+          ` · documento ${c.document_id} · cláusula ${c.clause_id}`,
         );
 
     const fullText = ctx ? ctx.text : c.excerpt;
-    const shortExcerpt = truncate(c.excerpt, 200);
-    const open = () => openClauseModal(ctx && ctx.title, fullText);
-    const relevanceBadge =
-      c.retrieval_source === "exclusion_co_retrieval"
-        ? h("span", { class: "pill pill--ghost" }, "exclusão co-recuperada")
-        : c.relevance_score == null
-          ? h("span", { class: "donut-caption" }, "relevância —")
-          : h(
-              "div",
-              { class: "row", style: "gap:8px" },
-              h("span", { class: "donut-caption" }, "relevância"),
-              relevanceDonut(c.relevance_score),
-            );
+    const shortExcerpt = truncate(c.excerpt, 240);
+    const modalSubtitle = ctx
+      ? `${ctx.insurer} · ${ctx.product_line} · SUSEP ${ctx.susep_process} · ${pageSpan}`
+      : `SUSEP ${c.susep_process} · Cláusula ${c.clause_id}`;
+    const open = () =>
+      openModal({
+        title: (ctx && ctx.title) || `Cláusula ${c.clause_id}`,
+        subtitle: modalSubtitle,
+        text: fullText,
+      });
+
+    const clauseTypeKey = CLAUSE_TYPE_LABEL[c.clause_type] ? c.clause_type : "other";
 
     card.append(
       h(
@@ -750,67 +1350,85 @@ function citationsCard(citations, ctxById) {
         { class: "citation" },
         h(
           "div",
-          { class: "row", style: "justify-content:space-between;align-items:center" },
-          h("span", { class: "pill pill--ghost" }, c.clause_type),
-          relevanceBadge,
+          { class: "citation-top" },
+          h("span", { class: `pill pill--clause-${clauseTypeKey}` }, clauseTypeText(c.clause_type)),
+          relevanceIndicator(c),
         ),
-        src,
+        meta,
         h("blockquote", { class: "excerpt", lang: "pt-BR", onclick: open }, shortExcerpt || "—"),
         ctx || c.excerpt
-          ? h("button", { type: "button", class: "link-btn", onclick: open }, "Ler cláusula completa →")
+          ? h(
+              "button",
+              { type: "button", class: "link-btn", onclick: open },
+              "Ler cláusula completa →",
+            )
           : null,
       ),
     );
   }
+
   if (indexMissing) {
     card.append(
       h(
         "p",
-        { class: "faint", style: "font-size:12px;margin:10px 0 0" },
-        "Texto completo da cláusula / página não exibido para algumas citações — o corpus " +
-          "processado (build/parsed_clauses.jsonl) não está disponível neste container.",
+        { class: "faint", style: "font-size:12px;margin:12px 0 0" },
+        "Texto completo ou página indisponível para algumas citações neste ambiente.",
       ),
     );
   }
+
   return card;
 }
 
-function checkpointCard(id, a, ctxById) {
-  const msg = h("div", { style: "margin-top:10px" });
+// --- Human Checkpoint (Sticky Right Rail when awaiting_review) ------------
+function checkpointCard(id, a) {
+  const msg = h("div", { style: "margin-top:12px" });
+  const editBox = h("div", { class: "edit-drawer", hidden: true });
+  let editBuilt = false;
+
   const card = h(
     "div",
-    { class: "card", style: "border:2px solid var(--accent)" },
+    { class: "card checkpoint-card" },
     h("h3", {}, "Checkpoint humano"),
     h(
       "p",
-      { class: "muted", style: "margin-top:0" },
-      "Nada é registrado até você decidir. Sua decisão é armazenada ao lado da opinião do " +
-        "sistema, nunca por cima dela.",
+      { class: "checkpoint-sub" },
+      "A decisão do analista é registrada ao lado do parecer do sistema, preservando integralmente o histórico original.",
     ),
     h(
       "div",
       { class: "field" },
       h("label", { for: "notes" }, "Observações (opcional)"),
-      h("textarea", { id: "notes", rows: "2", lang: "pt-BR" }),
+      h("textarea", {
+        id: "notes",
+        rows: "3",
+        lang: "pt-BR",
+        placeholder: "Registre justificativa ou contexto complementar da sua decisão…",
+      }),
     ),
     h(
       "div",
-      { class: "btn-row" },
-      h("button", { class: "btn btn--ok", onclick: () => decide("approve") }, "Aprovar"),
-      h("button", { class: "btn", onclick: () => toggleEdit() }, "Editar"),
-      h("button", { class: "btn btn--bad", onclick: () => decide("reject") }, "Rejeitar"),
+      { class: "checkpoint-actions" },
+      h(
+        "button",
+        { type: "button", class: "btn btn--approve", onclick: () => decide("approve") },
+        "Aprovar",
+      ),
+      h("button", { type: "button", class: "btn", onclick: () => toggleEdit() }, "Editar"),
+      h(
+        "button",
+        { type: "button", class: "btn btn--reject", onclick: () => decide("reject") },
+        "Rejeitar",
+      ),
     ),
     msg,
+    editBox,
   );
-
-  const editBox = h("div", { hidden: true, style: "margin-top:20px;padding-top:20px;border-top:1px solid var(--border)" });
-  card.append(editBox);
-  let editBuilt = false;
 
   function toggleEdit() {
     editBox.hidden = !editBox.hidden;
     if (!editBox.hidden && !editBuilt) {
-      editBox.append(editForm(a));
+      editBox.append(buildEditForm(a));
       editBuilt = true;
     }
   }
@@ -818,7 +1436,14 @@ function checkpointCard(id, a, ctxById) {
   async function decide(decision, edited) {
     const btns = card.querySelectorAll("button");
     btns.forEach((b) => (b.disabled = true));
-    msg.replaceChildren(h("span", { class: "spinner" }), " Enviando decisão…");
+    msg.replaceChildren(
+      h(
+        "div",
+        { class: "row", style: "font-size:13px;color:var(--text-muted)" },
+        h("span", { class: "spinner" }),
+        "Registrando decisão…",
+      ),
+    );
     try {
       const body = { decision, notes: $("#notes").value };
       if (edited) body.edited = edited;
@@ -826,109 +1451,136 @@ function checkpointCard(id, a, ctxById) {
         method: "POST",
         body: JSON.stringify(body),
       });
-      route(); // re-poll -> decided view
+      toast(`Decisão registrada: ${decisionText(decision)}`);
+      route();
     } catch (err) {
       btns.forEach((b) => (b.disabled = false));
       if (err.status === 409) {
-        toast("Já decidido.");
+        toast("Esta avaliação já foi decidida.");
         route();
         return;
       }
       let extra = "";
-      if (err.code === "unknown_clause" && err.details && err.details.clause_ids)
+      if (err.code === "unknown_clause" && err.details && err.details.clause_ids) {
         extra = ` — cláusula(s) desconhecida(s): ${err.details.clause_ids.join(", ")}`;
+      }
       msg.replaceChildren(banner("error", errText(err) + extra));
     }
   }
 
-  function editForm(a) {
+  function buildEditForm(assessment) {
     const wrap = h("div", { class: "stack" });
     const vSel = h(
       "select",
       { id: "e-verdict" },
       ...["compatible", "incompatible", "insufficient_information"].map((v) =>
-        h("option", { value: v, selected: v === a.verdict }, VERDICT_LABEL[v]),
+        h("option", { value: v, selected: v === assessment.verdict }, VERDICT_LABEL[v]),
       ),
     );
     const reasoning = h("textarea", { id: "e-reasoning", rows: "3", lang: "pt-BR" });
-    reasoning.value = a.reasoning || "";
+    reasoning.value = assessment.reasoning || "";
     const action = h("textarea", { id: "e-action", rows: "2", lang: "pt-BR" });
-    action.value = a.recommended_action || "";
+    action.value = assessment.recommended_action || "";
     const conf = h("input", {
       id: "e-conf",
       type: "text",
-      style: "font-family:var(--mono)",
-      value: String(a.confidence ?? 0.3),
+      class: "input-mono",
+      value: String(assessment.confidence ?? 0.5),
     });
 
     const citeWrap = h("div", { class: "stack" });
     const rows = [];
+
     function addCiteRow(c) {
-      const r = h(
-        "div",
-        { class: "row", style: "gap:6px" },
-        mini("clause_id", "ID da cláusula", c.clause_id),
-        mini("document_id", "ID do documento", c.document_id),
-        mini("susep_process", "processo SUSEP", c.susep_process),
-        mini("clause_type", "tipo de cláusula", c.clause_type),
-        h(
-          "button",
-          {
-            type: "button",
-            class: "btn btn--sm",
-            onclick: () => {
-              citeWrap.removeChild(r);
-              rows.splice(rows.indexOf(entry), 1);
-            },
-          },
-          "×",
+      const clauseTypeSel = h(
+        "select",
+        { dataset: { field: "clause_type" } },
+        ...Object.entries(CLAUSE_TYPE_LABEL).map(([k, lbl]) =>
+          h("option", { value: k, selected: (c.clause_type || "other") === k }, lbl),
         ),
       );
-      const entry = { row: r };
+      const cardRow = h(
+        "div",
+        { class: "cite-edit-card" },
+        h(
+          "div",
+          { class: "cite-edit-grid" },
+          mini("clause_id", "ID da cláusula", c.clause_id),
+          mini("document_id", "ID do documento", c.document_id),
+          mini("susep_process", "Processo SUSEP", c.susep_process),
+          clauseTypeSel,
+        ),
+        h(
+          "div",
+          { style: "margin-top:6px;text-align:right" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: "btn btn--sm",
+              onclick: () => {
+                citeWrap.removeChild(cardRow);
+                rows.splice(rows.indexOf(entry), 1);
+              },
+            },
+            "Remover",
+          ),
+        ),
+      );
+      const entry = { row: cardRow };
       rows.push(entry);
-      citeWrap.append(r);
+      citeWrap.append(cardRow);
     }
+
     function mini(fieldKey, placeholder, val) {
       const i = h("input", {
         type: "text",
+        class: "input-mono",
         placeholder,
         value: val || "",
-        style: "flex:1;min-width:110px;font-size:12px",
       });
       i.dataset.field = fieldKey;
       return i;
     }
-    (a.citations || []).forEach(addCiteRow);
+
+    (assessment.citations || []).forEach(addCiteRow);
 
     wrap.append(
       h(
         "p",
-        { class: "muted", style: "font-size:13px" },
-        "Sua revisão é registrada na decisão — o veredito, o texto e as citações originais " +
-          "do sistema permanecem inalterados.",
+        { class: "faint", style: "font-size:12px;margin:0" },
+        "Sua revisão será registrada separadamente, mantendo intacto o parecer original do sistema.",
       ),
-      field("Veredito", vSel),
-      field("Justificativa", reasoning),
+      field("Veredito revisado", vSel),
+      field("Justificativa revisada", reasoning),
       field("Ação recomendada", action),
-      field("Confiança (0–1)", conf),
-      h("label", {}, "Citações (pelo menos uma)"),
-      citeWrap,
+      field("Confiança (0 a 1)", conf),
       h(
         "div",
-        { class: "btn-row", style: "margin-top:8px" },
+        {},
+        h("label", {}, "Citações de suporte (mínimo 1)"),
+        citeWrap,
+      ),
+      h(
+        "div",
+        { class: "btn-row" },
         h(
           "button",
           {
             type: "button",
             class: "btn btn--sm",
-            onclick: () => addCiteRow({ susep_process: a.citations?.[0]?.susep_process || "" }),
+            onclick: () =>
+              addCiteRow({
+                susep_process: assessment.citations?.[0]?.susep_process || "",
+                clause_type: "coverage",
+              }),
           },
-          "+ citação",
+          "+ Adicionar citação",
         ),
         h(
           "button",
           { type: "button", class: "btn btn--sm btn--primary", onclick: submitEdit },
-          "Enviar edição",
+          "Salvar edição",
         ),
       ),
     );
@@ -936,17 +1588,17 @@ function checkpointCard(id, a, ctxById) {
 
     function submitEdit() {
       const citations = rows.map((entry) => {
-        const inputs = entry.row.querySelectorAll("input[data-field]");
+        const controls = entry.row.querySelectorAll("[data-field]");
         const o = {};
-        inputs.forEach((i) => (o[i.dataset.field] = i.value.trim()));
-        const orig = (a.citations || []).find((c) => c.clause_id === o.clause_id);
+        controls.forEach((ctrl) => (o[ctrl.dataset.field] = ctrl.value.trim()));
+        const orig = (assessment.citations || []).find((c) => c.clause_id === o.clause_id);
         o.excerpt = orig ? orig.excerpt : o.clause_id;
         o.relevance_score = orig ? orig.relevance_score : null;
         o.retrieval_source = orig ? orig.retrieval_source : "rerank";
         return o;
       });
       if (!citations.length) {
-        msg.replaceChildren(banner("error", "Uma edição precisa de pelo menos uma citação."));
+        msg.replaceChildren(banner("error", "Uma edição exige pelo menos uma citação."));
         return;
       }
       decide("edit", {
@@ -960,107 +1612,109 @@ function checkpointCard(id, a, ctxById) {
   }
 
   function field(label, control) {
-    return h("div", { class: "field" }, h("label", {}, label), control);
+    return h("div", { class: "field", style: "margin-bottom:4px" }, h("label", {}, label), control);
   }
 
   return card;
 }
 
-// --- decided + audit ----------------------------------------------------
-async function renderDecided(root, id, a) {
-  const ctxById = await clauseContext(a.citations);
-  const d = a.decision || {};
-  const body = h("div", {});
+// --- Analyst Decision Summary (Sticky Right Rail when decided) ------------
+function decisionSummaryCard(decision) {
+  const d = decision || {};
+  const key = d.decision || "decided";
+  const summaryCopy =
+    d.decision === "approve"
+      ? "Parecer aprovado conforme recomendado pelo sistema."
+      : d.decision === "reject"
+        ? "Parecer rejeitado pelo analista. O registro original permanece preservado."
+        : d.decision === "edit"
+          ? "Parecer revisado pelo analista. Confira a versão editada ao lado."
+          : "Decisão registrada.";
 
-  body.append(
+  const hasNotes = Boolean(d.notes && d.notes.trim());
+
+  return h(
+    "div",
+    { class: `card decision-card decision-card--${key}` },
+    h("div", { class: "card-title-sm" }, "Decisão do analista"),
     h(
       "div",
-      { class: "card" },
-      h(
-        "div",
-        { class: "card-title" },
-        h("h2", {}, "Decidido"),
-        h("span", { class: `pill pill--${decisionPill(d.decision)}` }, DECISION_LABEL[d.decision] || d.decision || "—"),
-      ),
-      h("div", { class: "kv" }, h("b", {}, "Decidido em"), ts(d.decided_at)),
-      d.notes
-        ? h("div", { class: "kv" }, h("b", {}, "Observações"), h("span", { lang: "pt-BR" }, d.notes))
-        : null,
+      { class: "row-between", style: "margin-bottom:10px" },
+      h("span", { class: `pill pill--lg pill--${key}` }, decisionText(d.decision)),
+      h("span", { class: "mono faint", style: "font-size:12px" }, formatDateTime(d.decided_at)),
     ),
-  );
-
-  const system = h(
-    "div",
-    { class: "card" },
-    h("h3", {}, "Opinião do sistema"),
+    h("p", { class: "muted", style: "font-size:13px;margin:0" }, summaryCopy),
     h(
-      "p",
-      {},
-      h("span", { class: `pill pill--${a.verdict}` }, verdictText(a.verdict)),
-      ` · confiança ${pct(a.confidence)}`,
-    ),
-    h("p", { lang: "pt-BR", class: "muted" }, a.reasoning || "—"),
-  );
-  const analyst = h(
-    "div",
-    { class: "card" },
-    h("h3", {}, "Decisão do analista"),
-    d.edited_assessment
-      ? h(
-          "div",
-          {},
-          h(
-            "p",
-            {},
-            h("span", { class: `pill pill--${d.edited_assessment.verdict}` }, verdictText(d.edited_assessment.verdict)),
-            ` · confiança ${pct(d.edited_assessment.confidence)}`,
-          ),
-          h("p", { lang: "pt-BR", class: "muted" }, d.edited_assessment.reasoning || "—"),
-          h("p", { lang: "pt-BR", class: "muted", style: "margin:0" }, d.edited_assessment.recommended_action || ""),
-        )
-      : h(
-          "p",
-          { class: "muted", style: "margin:0" },
-          d.decision === "approve"
-            ? "Aprovado conforme recomendado."
-            : d.decision === "reject"
-              ? "Rejeitado. A opinião do sistema permanece registrada, sem alterações."
-              : "—",
-        ),
-  );
-  body.append(h("div", { class: "compare" }, system, analyst));
-
-  body.append(citationsCard(a.citations, ctxById));
-
-  // audit trail
-  const auditCard = h(
-    "div",
-    { class: "card" },
-    h("h3", {}, "Trilha de auditoria"),
-    h(
-      "p",
-      { class: "muted", style: "margin-top:0;font-size:13px" },
-      "Vazia até que uma decisão seja registrada — a trilha definitiva é gravada uma única " +
-        "vez, no checkpoint.",
+      "div",
+      { class: hasNotes ? "decision-notes" : "decision-notes decision-notes--empty", lang: "pt-BR" },
+      hasNotes ? d.notes.trim() : "Sem observações adicionais.",
     ),
   );
-  body.append(auditCard);
-  try {
-    const trail = await apiFetch(`/v1/assessments/${encodeURIComponent(id)}/audit`);
-    auditCard.append(auditTable(trail.entries || []));
-  } catch (err) {
-    auditCard.append(banner("warn", `Não foi possível carregar a trilha de auditoria — ${errText(err)}`));
-  }
-
-  body.append(backLink());
-  root.replaceChildren(body);
 }
 
-const decisionPill = (d) =>
-  d === "approve" ? "compatible" : d === "reject" ? "incompatible" : "product_claim_mismatch";
+// --- Collapsible Audit Trail ----------------------------------------------
+async function loadAuditAccordion(host, id) {
+  const placeholder = h(
+    "div",
+    { class: "card card--subtle", style: "padding:14px 18px" },
+    h(
+      "div",
+      { class: "row", style: "font-size:13px;color:var(--text-faint)" },
+      h("span", { class: "spinner" }),
+      "Carregando trilha de auditoria…",
+    ),
+  );
+  host.replaceChildren(placeholder);
+
+  try {
+    const trail = await apiFetch(`/v1/assessments/${encodeURIComponent(id)}/audit`);
+    const entries = trail.entries || [];
+    const models = [...new Set(entries.map((e) => e.model).filter(Boolean))];
+    const totalTokens = entries.reduce((sum, e) => sum + (e.total_tokens || 0), 0);
+
+    const summaryParts = [`${entries.length} ${entries.length === 1 ? "etapa" : "etapas"}`];
+    if (models.length) {
+      summaryParts.push(models.length === 1 ? models[0] : `${models.length} modelos`);
+    }
+    if (totalTokens > 0) {
+      summaryParts.push(`${formatInt(totalTokens)} tokens`);
+    }
+
+    const details = h(
+      "details",
+      { class: "audit-accordion" },
+      h(
+        "summary",
+        { class: "audit-summary" },
+        h(
+          "div",
+          { class: "audit-summary-left" },
+          h("span", { class: "audit-summary-title" }, "Trilha de auditoria"),
+          h("span", { class: "audit-summary-meta mono" }, `· ${summaryParts.join(" · ")}`),
+        ),
+        iconChevron(16),
+      ),
+      h(
+        "div",
+        { class: "audit-body" },
+        entries.length
+          ? auditTable(entries)
+          : h(
+              "p",
+              { class: "muted", style: "padding:16px 18px;margin:0;font-size:13px" },
+              "Nenhum evento de auditoria registrado para esta execução.",
+            ),
+      ),
+    );
+    host.replaceChildren(details);
+  } catch (err) {
+    host.replaceChildren(
+      banner("warn", `Não foi possível carregar a trilha de auditoria — ${errText(err)}`),
+    );
+  }
+}
 
 function auditTable(entries) {
-  const wrap = h("div", { class: "audit-wrap" });
   const table = h(
     "table",
     { class: "audit" },
@@ -1070,140 +1724,282 @@ function auditTable(entries) {
       h(
         "tr",
         {},
-        ...["N°", "nó", "ação", "modelo", "tokens", "conf.", "detalhe", "hora"].map((t) => h("th", {}, t)),
+        ...["#", "Etapa / Ação", "Modelo / Tokens", "Conf.", "Detalhe", "Horário"].map((col) =>
+          h("th", {}, col),
+        ),
       ),
     ),
   );
+
   const tbody = h("tbody", {});
   for (const e of entries) {
-    const isDecision = e.action && e.action.startsWith("human_decision:");
-    const tr = h(
-      "tr",
-      { class: isDecision ? "audit-row--decision" : "" },
-      h("td", {}, String(e.sequence)),
-      h("td", {}, NODE_LABEL[e.node] || e.node),
-      h("td", {}, ACTION_LABEL[e.action] || e.action.replace(/^human_decision:/, "decisão: ")),
-      h("td", {}, e.model || "—"),
-      h(
-        "td",
-        {},
-        e.total_tokens != null
-          ? `${e.input_tokens ?? "?"}/${e.output_tokens ?? "?"}/${e.total_tokens}`
-          : "—",
-      ),
-      h("td", {}, e.confidence != null ? e.confidence.toFixed(2) : "—"),
-      h("td", { class: "wrap" }, e.node_input || "—"),
-      h("td", {}, ts(e.timestamp)),
-    );
-    tbody.append(tr);
+    const isDecision = Boolean(e.action && e.action.startsWith("human_decision:"));
+    const tokenText =
+      e.total_tokens != null ? `${formatInt(e.total_tokens)} tokens` : null;
+    const tokenTitle =
+      e.total_tokens != null
+        ? `Entrada: ${e.input_tokens ?? "—"} · Saída: ${e.output_tokens ?? "—"} · Total: ${e.total_tokens}`
+        : "";
+
+    const detailCell = h("td", { class: "cell-wrap" });
+    if (e.node_input) {
+      detailCell.append(h("div", { class: "mono", style: "font-size:11.5px" }, e.node_input));
+    }
     if (e.payload) {
-      tbody.append(
+      detailCell.append(
         h(
-          "tr",
-          {},
-          h(
-            "td",
-            { colspan: "8" },
-            h(
-              "details",
-              { open: isDecision ? "open" : null },
-              h("summary", {}, "payload"),
-              h("pre", { class: "audit-payload", lang: "pt-BR" }, JSON.stringify(e.payload, null, 2)),
-            ),
-          ),
+          "button",
+          {
+            type: "button",
+            class: "audit-payload-btn",
+            style: e.node_input ? "margin-top:6px" : "",
+            onclick: () =>
+              openModal({
+                title: `${NODE_LABEL[e.node] || e.node} — ${actionText(e.action)}`,
+                subtitle: `Etapa #${e.sequence} · ${formatDateTime(e.timestamp)}`,
+                text: JSON.stringify(e.payload, null, 2),
+                isJson: true,
+              }),
+          },
+          "Ver JSON",
         ),
       );
     }
+    if (!e.node_input && !e.payload) {
+      detailCell.textContent = "—";
+    }
+
+    const d = e.timestamp ? new Date(e.timestamp) : null;
+    const timeCell =
+      d && !Number.isNaN(d.getTime())
+        ? h(
+            "td",
+            { class: "cell-time", title: DATE_FMT.format(d) },
+            h("div", {}, DATE_ONLY_FMT.format(d)),
+            h("div", {}, TIME_ONLY_FMT.format(d)),
+          )
+        : h("td", { class: "cell-time" }, "—");
+
+    const modelCell = h(
+      "td",
+      { class: "cell-stack", title: tokenTitle },
+      h("div", { class: "audit-model" }, e.model || "—"),
+      tokenText ? h("div", { class: "audit-secondary mono" }, tokenText) : null,
+    );
+
+    tbody.append(
+      h(
+        "tr",
+        { class: isDecision ? "audit-row--decision" : "" },
+        h("td", { class: "cell-mono" }, String(e.sequence)),
+        h(
+          "td",
+          { class: "cell-stack" },
+          h("div", { class: "audit-primary" }, NODE_LABEL[e.node] || e.node),
+          h("div", { class: "audit-secondary" }, actionText(e.action)),
+        ),
+        modelCell,
+        h("td", { class: "cell-mono" }, e.confidence != null ? pct(e.confidence) : "—"),
+        detailCell,
+        timeCell,
+      ),
+    );
   }
   table.append(tbody);
-  wrap.append(table);
-  return wrap;
+  return h("div", { class: "audit-wrap" }, table);
 }
 
 // ===========================================================================
-// view: history
+// VIEW 3: Unified & Deduplicated History
 // ===========================================================================
 async function viewHistory() {
-  const root = h("div", {}, h("h1", {}, "Histórico"));
+  const root = h("div", {});
   render(root);
 
-  const local = recents();
-  if (local.length) {
-    root.append(
-      h("h2", { class: "section" }, "Nesta sessão"),
-      list(local, (r) => ({
-        id: r.assessment_id,
-        claim: r.claim_id,
-        status: r.status,
-        verdict: r.verdict,
-        at: r.at,
-      })),
+  root.append(
+    h(
+      "div",
+      { class: "page-header" },
+      h("h1", {}, "Histórico de avaliações"),
       h(
         "p",
-        { class: "faint", style: "font-size:12px" },
-        "Mantido neste navegador. Execuções em andamento e falhas nunca aparecem na lista do " +
-          "servidor abaixo — só as que aguardam revisão ou já foram decididas.",
+        { class: "page-subtitle" },
+        "Lista unificada das avaliações persistidas no servidor e execuções em andamento nesta sessão.",
       ),
-    );
-  }
+    ),
+    h("div", { class: "loading-state" }, h("span", { class: "spinner" }), "Carregando histórico…"),
+  );
 
-  root.append(h("h2", { class: "section" }, "No servidor"));
+  let serverRows = [];
+  let serverErr = null;
   try {
-    const rows = await apiFetch("/v1/assessments?limit=50");
-    if (!rows.length) root.append(h("p", { class: "muted" }, "Nada decidido ainda."));
-    else
-      root.append(
-        list(rows, (a) => ({
-          id: a.assessment_id,
-          claim: a.claim_id,
-          status: a.status,
-          verdict: a.verdict,
-          at: Date.parse(a.created_at),
-        })),
-      );
+    serverRows = await apiFetch("/v1/assessments?limit=50");
   } catch (err) {
-    root.append(banner("error", errText(err), viewHistory));
+    serverErr = err;
   }
 
-  function list(items, pick) {
-    const ul = h("ul", { class: "list-reset stack" });
-    for (const it of items) {
-      const v = pick(it);
-      ul.append(
-        h(
-          "li",
-          { class: "card", style: "padding:14px 18px" },
+  // Merge and deduplicate strictly by assessment_id (server state wins)
+  const mergedMap = new Map();
+  for (const a of serverRows) {
+    mergedMap.set(a.assessment_id, {
+      id: a.assessment_id,
+      claim: a.claim_id,
+      status: a.status,
+      verdict: a.verdict,
+      createdAt: a.created_at,
+      sortTime: Date.parse(a.created_at) || 0,
+      localOnly: false,
+    });
+  }
+  for (const r of recents()) {
+    if (!r || !r.assessment_id) continue;
+    if (mergedMap.has(r.assessment_id)) continue;
+    mergedMap.set(r.assessment_id, {
+      id: r.assessment_id,
+      claim: r.claim_id,
+      status: r.status,
+      verdict: r.verdict,
+      createdAt: r.at ? new Date(r.at).toISOString() : null,
+      sortTime: r.at || 0,
+      localOnly: true,
+    });
+  }
+
+  const allItems = [...mergedMap.values()].sort((x, y) => y.sortTime - x.sortTime);
+  let activeFilter = "all";
+
+  const toolbar = h("div", { class: "history-toolbar" });
+  const listHost = h("div", {});
+
+  const content = h(
+    "div",
+    {},
+    h(
+      "div",
+      { class: "page-header" },
+      h("h1", {}, "Histórico de avaliações"),
+      h(
+        "p",
+        { class: "page-subtitle" },
+        "Lista unificada das avaliações persistidas no servidor e execuções em andamento nesta sessão.",
+      ),
+    ),
+    serverErr ? banner("error", errText(serverErr), viewHistory) : null,
+    toolbar,
+    listHost,
+  );
+  root.replaceChildren(content);
+
+  function renderFiltered() {
+    const counts = {
+      all: allItems.length,
+      awaiting_review: allItems.filter((i) => i.status === "awaiting_review").length,
+      decided: allItems.filter((i) => i.status === "decided").length,
+    };
+
+    const tabs = [
+      { key: "all", label: "Todos", count: counts.all },
+      { key: "awaiting_review", label: "Aguardando revisão", count: counts.awaiting_review },
+      { key: "decided", label: "Decididos", count: counts.decided },
+    ];
+
+    toolbar.replaceChildren(
+      h(
+        "div",
+        { class: "filter-tabs", role: "tablist", "aria-label": "Filtrar por status" },
+        ...tabs.map((t) =>
           h(
-            "a",
-            { href: `#/a/${encodeURIComponent(v.id)}`, style: "display:block" },
+            "button",
+            {
+              type: "button",
+              role: "tab",
+              "aria-selected": String(activeFilter === t.key),
+              class: `filter-tab${activeFilter === t.key ? " is-active" : ""}`,
+              onclick: () => {
+                activeFilter = t.key;
+                renderFiltered();
+              },
+            },
+            t.label,
+            h("span", { class: "filter-count" }, String(t.count)),
+          ),
+        ),
+      ),
+      h("a", { href: "#/", class: "btn btn--primary btn--sm" }, "+ Nova avaliação"),
+    );
+
+    const visible =
+      activeFilter === "all"
+        ? allItems
+        : allItems.filter((item) => item.status === activeFilter);
+
+    if (!visible.length) {
+      listHost.replaceChildren(
+        h(
+          "div",
+          { class: "empty-state" },
+          h(
+            "p",
+            {},
+            activeFilter === "all"
+              ? "Nenhuma avaliação encontrada ainda."
+              : `Nenhuma avaliação com status "${tabs.find((t) => t.key === activeFilter)?.label}".`,
+          ),
+          h("a", { href: "#/", class: "btn btn--primary btn--sm" }, "Iniciar primeira avaliação"),
+        ),
+      );
+      return;
+    }
+
+    const list = h("div", { class: "history-list" });
+    for (const item of visible) {
+      list.append(
+        h(
+          "a",
+          { class: "history-row", href: `#/a/${encodeURIComponent(item.id)}` },
+          h(
+            "div",
+            { class: "history-row-main" },
             h(
               "div",
-              { class: "row", style: "justify-content:space-between" },
-              h(
-                "span",
-                {},
-                h("b", {}, v.claim || v.id),
-                v.verdict
-                  ? h("span", { class: `pill pill--${v.verdict}`, style: "margin-left:8px" }, verdictText(v.verdict))
-                  : null,
-              ),
-              h("span", { class: "pill pill--ghost" }, v.status || "—"),
+              { class: "history-row-top" },
+              h("span", { class: "history-claim" }, item.claim || shortId(item.id)),
+              item.verdict
+                ? h("span", { class: `pill pill--${item.verdict}` }, verdictText(item.verdict))
+                : null,
+              item.localOnly
+                ? h("span", { class: "pill pill--ghost" }, "Sessão local")
+                : null,
             ),
             h(
               "div",
-              { class: "faint", style: "font-size:12px;margin-top:6px;font-family:var(--mono)" },
-              `${v.id}${v.at ? ` · ${new Date(v.at).toLocaleString()}` : ""}`,
+              { class: "history-row-sub" },
+              copyableId(item.id),
+              h("span", { "aria-hidden": "true" }, "·"),
+              h("span", { class: "mono" }, formatDateTime(item.createdAt)),
             ),
+          ),
+          h(
+            "div",
+            { class: "history-row-right" },
+            h(
+              "span",
+              { class: `pill pill--${item.status || "neutral"}` },
+              statusText(item.status),
+            ),
+            h("span", { class: "history-arrow", "aria-hidden": "true" }, "→"),
           ),
         ),
       );
     }
-    return ul;
+    listHost.replaceChildren(list);
   }
+
+  renderFiltered();
 }
 
 // ===========================================================================
-// shared
+// Shared API helper
 // ===========================================================================
 async function clauseContext(citations) {
   const ids = [...new Set((citations || []).map((c) => c.clause_id))];
@@ -1215,14 +2011,4 @@ async function clauseContext(citations) {
   } catch {
     return {};
   }
-}
-
-function backLink() {
-  return h(
-    "p",
-    { style: "margin-top:20px" },
-    h("a", { href: "#/" }, "← Nova avaliação"),
-    "   ",
-    h("a", { href: "#/history" }, "Histórico"),
-  );
 }
