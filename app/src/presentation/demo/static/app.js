@@ -49,9 +49,9 @@ function svgEl(viewBox, width, height, paths, attrs = {}) {
   return svg;
 }
 
-const iconCheck = (size = 14) =>
+const iconCheck = (size = 13) =>
   svgEl("0 0 24 24", size, size, [["polyline", { points: "20 6 9 17 4 12" }]], {
-    "stroke-width": 2.5,
+    "stroke-width": 2.4,
   });
 
 const iconSkip = (size = 12) =>
@@ -67,6 +67,30 @@ const iconChevron = (size = 16) =>
   svgEl("0 0 24 24", size, size, [["polyline", { points: "6 9 12 15 18 9" }]], {
     class: "audit-chevron",
   });
+
+const svgForkIn = (stateClass = "") =>
+  svgEl(
+    "0 0 18 52",
+    18,
+    52,
+    [["path", { d: "M0 26 H9 M9 13 V39 M9 13 H18 M9 39 H18" }]],
+    {
+      class: `dag-bracket${stateClass ? ` dag-bracket--${stateClass}` : ""}`,
+      "stroke-width": "1.5",
+    },
+  );
+
+const svgForkOut = (stateClass = "") =>
+  svgEl(
+    "0 0 18 52",
+    18,
+    52,
+    [["path", { d: "M0 13 H9 M0 39 H9 M9 13 V39 M9 26 H18" }]],
+    {
+      class: `dag-bracket${stateClass ? ` dag-bracket--${stateClass}` : ""}`,
+      "stroke-width": "1.5",
+    },
+  );
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -213,7 +237,7 @@ const SEVERITY_LABEL = {
 
 const FLAG_SOURCE_LABEL = {
   deterministic: "Regra determinística",
-  llm: "Análise semântica",
+  llm: "LLM (análise semântica)",
 };
 
 const CHECK_LABEL = {
@@ -230,30 +254,30 @@ const CHECK_LABEL = {
 };
 
 const NODE_LABEL = {
-  intake: "Entrada",
+  intake: "Intake",
   clarification: "Esclarecimento",
   clarification_exhausted: "Esclarecimento esgotado",
-  retrieval: "Recuperação",
+  retrieval: "Retrieval",
   compatibility: "Compatibilidade",
   consistency: "Consistência",
-  injection_scan: "Verificação de injeção",
+  injection_scan: "Prompt Injection Scan",
   recommendation: "Recomendação",
-  human_review: "Revisão humana",
+  human_review: "Checkpoint HITL",
 };
 
 const ACTION_LABEL = {
   extract_entities: "Entidades extraídas",
   generate_questions: "Perguntas geradas",
   exhaust_clarification_budget: "Limite de esclarecimento atingido",
-  retrieve_clauses: "Cláusulas recuperadas",
+  retrieve_clauses: "Retrieval de cláusulas",
   assess: "Compatibilidade avaliada",
-  deterministic_checks: "Verificações determinísticas",
+  deterministic_checks: "Checks determinísticos",
   semantic_judgement: "Julgamento semântico",
   flagged: "Trecho sinalizado",
-  scan_clean: "Varredura sem alertas",
+  scan_clean: "Scan sem alertas",
   skipped_disabled: "Ignorado (desativado)",
   consolidate: "Recomendação consolidada",
-  persist_audit_trail_failed: "Falha ao gravar auditoria",
+  persist_audit_trail_failed: "Falha ao persistir Audit Trail",
 };
 
 const MISSING_LABEL = {
@@ -264,25 +288,6 @@ const MISSING_LABEL = {
   tipo_evento_condicao: "Tipo de evento / condição",
 };
 
-// Collapsed pipeline stages for the progress stepper
-const STAGES = [
-  { key: "intake", label: "Entrada", nodes: ["intake"] },
-  {
-    key: "clarification",
-    label: "Esclarecimento",
-    nodes: ["clarification", "clarification_exhausted"],
-    conditional: true,
-  },
-  { key: "retrieval", label: "Recuperação", nodes: ["retrieval"] },
-  {
-    key: "assessment",
-    label: "Avaliação",
-    nodes: ["compatibility", "consistency", "injection_scan"],
-  },
-  { key: "recommendation", label: "Recomendação", nodes: ["recommendation"] },
-  { key: "review", label: "Revisão humana", nodes: ["human_review"] },
-];
-
 const POST_CLARIFICATION_NODES = [
   "retrieval",
   "compatibility",
@@ -291,6 +296,16 @@ const POST_CLARIFICATION_NODES = [
   "recommendation",
   "human_review",
 ];
+
+const POST_RETRIEVAL_NODES = [
+  "compatibility",
+  "consistency",
+  "injection_scan",
+  "recommendation",
+  "human_review",
+];
+
+const POST_PARALLEL_NODES = ["recommendation", "human_review"];
 
 const DATE_FMT = new Intl.DateTimeFormat("pt-BR", {
   dateStyle: "short",
@@ -360,17 +375,14 @@ function sanitizeProse(text) {
 function cleanExampleNote(note) {
   if (!note) return "";
   let s = String(note).trim();
-  // "... simples. Esperado: compatível, com base na cláusula..." -> "... simples, com base na cláusula..."
   s = s.replace(
     /\.\s*Esperado:\s*(?:compatível|incompatível|informação insuficiente),\s*/gi,
     ", ",
   );
-  // "... proibido. Esperado: incompatível — uma cláusula..." -> "... proibido — uma cláusula..."
   s = s.replace(
     /\.\s*Esperado:\s*(?:compatível|incompatível|informação insuficiente)\s*(?:—|–|-)\s*/gi,
     " — ",
   );
-  // Trailing "Esperado: compatível." / "Esperado: informação insuficiente (...)."
   s = s.replace(
     /\s*Esperado:\s*(?:compatível|incompatível|informação insuficiente)[^.]*\.?\s*$/gi,
     "",
@@ -378,6 +390,184 @@ function cleanExampleNote(note) {
   s = s.trim();
   if (s && !/[.!?]$/.test(s)) s += ".";
   return s;
+}
+
+// ---------------------------------------------------------------------------
+// Clause reference slug formatting & interactive prose chips (Move 3)
+// ---------------------------------------------------------------------------
+const CLAUSE_SLUG_RE = /^\d+:[a-z0-9._-]*[a-z/][a-z0-9._/-]*$/i;
+
+function formatClauseChipLabel(clauseId) {
+  if (!clauseId) return "§";
+  const withoutDoc = String(clauseId).replace(/^\d+:/, "");
+  const parts = withoutDoc.split("/").filter(Boolean);
+  const last = parts[parts.length - 1] || withoutDoc;
+
+  // Purely numeric or dotted section numbers (e.g. "13.3", "1.1.2", "1", "4.2.a")
+  if (/^\d+(?:\.[a-z0-9]+)*$/i.test(last)) {
+    return `§ ${last}`;
+  }
+  // Slug starting with a clause number followed by words (e.g. "13-procedimentos-em-caso-de-sinistro")
+  const leadingNum = last.match(/^(\d+(?:\.\d+)*)-/);
+  if (leadingNum) {
+    return `§ ${leadingNum[1]}`;
+  }
+  // Named section (e.g. "glossario")
+  const readable = last.replace(/[-_]+/g, " ").trim();
+  return `§ ${readable.length > 16 ? `${readable.slice(0, 15)}…` : readable}`;
+}
+
+function isClauseToken(token, knownIds) {
+  if (!token) return false;
+  if (knownIds && knownIds.has(token)) return true;
+  return CLAUSE_SLUG_RE.test(token);
+}
+
+// Converts raw clause slugs inside model prose (e.g. [21:13-procedimentos/13.3],
+// [18:9/12.3, 18:10/10.1], `1:clausulas/1.1.2`, or bare slugs) into interactive
+// clickable `§ ...` buttons without touching innerHTML.
+function renderProseWithClauseChips(text, { citations = [], ctxById = {}, onSelectClause } = {}) {
+  const clean = sanitizeProse(text);
+  if (clean === "—") return [clean];
+
+  const knownIds = new Set((citations || []).map((c) => c.clause_id));
+  // Matches: [id] or [id1, id2], `id`, or bare doc:slug/path
+  const tokenPattern =
+    /\[([^\[\]]+)\]|`([^`\s]+)`|\b(\d+:[a-z0-9._-]*[a-z/][a-z0-9._/-]*)/gi;
+
+  const nodes = [];
+  let lastIndex = 0;
+
+  function makeChip(rawId) {
+    const ctx = ctxById[rawId];
+    const tooltip = ctx && ctx.title ? `${rawId} — ${ctx.title}` : rawId;
+    return h(
+      "button",
+      {
+        type: "button",
+        class: "clause-ref-chip",
+        title: tooltip,
+        "aria-label": `Ir para citação ${rawId}`,
+        onclick: () => {
+          if (onSelectClause) onSelectClause(rawId);
+        },
+      },
+      formatClauseChipLabel(rawId),
+    );
+  }
+
+  let match;
+  while ((match = tokenPattern.exec(clean)) !== null) {
+    const fullMatch = match[0];
+    const bracketInner = match[1];
+    const backtickInner = match[2];
+    const bareMatch = match[3];
+
+    let matchedIds = null;
+    let trailingPunct = "";
+
+    if (bracketInner != null) {
+      const candidates = bracketInner
+        .split(/[,;]/)
+        .map((s) => s.trim().replace(/^`|`$/g, ""))
+        .filter(Boolean);
+      if (candidates.length && candidates.every((c) => isClauseToken(c, knownIds))) {
+        matchedIds = candidates;
+      }
+    } else if (backtickInner != null) {
+      if (isClauseToken(backtickInner, knownIds)) {
+        matchedIds = [backtickInner];
+      }
+    } else if (bareMatch != null) {
+      // Preserve sentence-ending punctuation that may trail a bare slug
+      const trimmed = bareMatch.replace(/[.,;:!?)]+$/, "");
+      trailingPunct = bareMatch.slice(trimmed.length);
+      if (isClauseToken(trimmed, knownIds)) {
+        matchedIds = [trimmed];
+      }
+    }
+
+    if (!matchedIds) continue;
+
+    if (match.index > lastIndex) {
+      nodes.push(clean.slice(lastIndex, match.index));
+    }
+    matchedIds.forEach((cid, idx) => {
+      if (idx > 0) nodes.push(" ");
+      nodes.push(makeChip(cid));
+    });
+    if (trailingPunct) nodes.push(trailingPunct);
+
+    lastIndex = match.index + fullMatch.length;
+  }
+
+  if (lastIndex < clean.length) {
+    nodes.push(clean.slice(lastIndex));
+  }
+
+  return nodes.length ? nodes : [clean];
+}
+
+// ---------------------------------------------------------------------------
+// Safe JSON syntax highlighter for dark code blocks (no innerHTML)
+// ---------------------------------------------------------------------------
+function renderHighlightedJson(jsonText) {
+  const pre = h("pre", { class: "audit-payload-pre", lang: "pt-BR" });
+  const tokenRe =
+    /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g;
+
+  let last = 0;
+  let m;
+  while ((m = tokenRe.exec(jsonText)) !== null) {
+    if (m.index > last) pre.append(jsonText.slice(last, m.index));
+    const tok = m[0];
+    let cls = "json-num";
+    if (tok.startsWith('"')) {
+      cls = tok.endsWith(":") ? "json-key" : "json-str";
+    } else if (tok === "true" || tok === "false") {
+      cls = "json-bool";
+    } else if (tok === "null") {
+      cls = "json-null";
+    }
+    pre.append(h("span", { class: cls }, tok));
+    last = m.index + tok.length;
+  }
+  if (last < jsonText.length) pre.append(jsonText.slice(last));
+  return pre;
+}
+
+function darkJsonBlock({ label, jsonText, onClose }) {
+  return h(
+    "div",
+    { class: "code-block-dark" },
+    h(
+      "div",
+      { class: "code-block-head" },
+      h("span", {}, label || "Payload JSON"),
+      h(
+        "div",
+        { class: "code-block-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "code-dark-btn",
+            onclick: () => copyText(jsonText, "JSON copiado"),
+          },
+          iconCopy(12),
+          "Copiar",
+        ),
+        onClose
+          ? h(
+              "button",
+              { type: "button", class: "code-dark-btn", onclick: onClose },
+              "Fechar",
+            )
+          : null,
+      ),
+    ),
+    renderHighlightedJson(jsonText),
+  );
 }
 
 function copyableId(id) {
@@ -404,7 +594,7 @@ function copyableId(id) {
 }
 
 // ---------------------------------------------------------------------------
-// Modal (reused for Full Clause text and Audit JSON payload inspection)
+// Modal (Full Clause text & optional JSON inspection)
 // ---------------------------------------------------------------------------
 function openModal({ title, subtitle, text, isJson = false }) {
   $("#modal-title").textContent = title || "Detalhes";
@@ -419,23 +609,12 @@ function openModal({ title, subtitle, text, isJson = false }) {
 
   const bodyEl = $("#modal-body");
   if (isJson) {
-    const pre = h("pre", { class: "audit-payload-pre", lang: "pt-BR" }, text || "{}");
-    const copyRow = h(
-      "div",
-      { class: "row-between", style: "margin-bottom:10px" },
-      h("span", { class: "faint", style: "font-size:12px" }, "Payload JSON registrado na auditoria"),
-      h(
-        "button",
-        {
-          type: "button",
-          class: "btn btn--sm",
-          onclick: () => copyText(text || "{}", "JSON copiado"),
-        },
-        iconCopy(13),
-        "Copiar JSON",
-      ),
+    bodyEl.replaceChildren(
+      darkJsonBlock({
+        label: "Payload JSON registrado no Audit Trail",
+        jsonText: text || "{}",
+      }),
     );
-    bodyEl.replaceChildren(copyRow, pre);
   } else {
     bodyEl.textContent = text || "(vazio)";
   }
@@ -485,7 +664,7 @@ function banner(kind, msg, onRetry) {
           "a",
           {
             href: "#",
-            style: "font-weight:600;margin-left:6px",
+            style: "font-weight:500;margin-left:6px;text-decoration:underline",
             onclick: (e) => {
               e.preventDefault();
               onRetry();
@@ -543,11 +722,42 @@ window.addEventListener("hashchange", route);
 window.addEventListener("DOMContentLoaded", route);
 
 // ===========================================================================
-// VIEW 1: Home / Nova avaliação (2-column asymmetric workspace)
+// VIEW 1: Home / Nova avaliação
+// Full-width page header + architecture telemetry strip -> aligned 2-col grid
 // ===========================================================================
 async function viewIntake() {
   const wrap = h("div", {});
   render(wrap);
+
+  // Full-width header so form card and examples panel align horizontally
+  const pageHeader = h(
+    "div",
+    { class: "page-header" },
+    h("h1", {}, "Avaliar um sinistro"),
+    h(
+      "p",
+      { class: "page-subtitle" },
+      "Insira o relato do segurado e o processo SUSEP para analisar a compatibilidade com as condições gerais, ou selecione um exemplo pronto ao lado.",
+    ),
+    h(
+      "div",
+      {
+        class: "arch-telemetry",
+        role: "note",
+        "aria-label": "Especificações técnicas do pipeline",
+      },
+      h("span", { class: "arch-dot", "aria-hidden": "true" }),
+      h("span", {}, "Corpus SUSEP"),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", {}, "30 produtos"),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", {}, "4.540 chunks"),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", {}, "Hybrid RAG + Reranker"),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", {}, "LangGraph HITL"),
+    ),
+  );
 
   const formCard = h(
     "form",
@@ -604,31 +814,20 @@ async function viewIntake() {
       "div",
       { class: "intake-form-footer" },
       h("button", { type: "submit", class: "btn btn--primary" }, "Executar avaliação"),
-      h("span", { class: "intake-eta" }, "Execução típica do pipeline: 1 a 4 minutos"),
+      h("span", { class: "intake-eta" }, "Pipeline típico: 1–4 min"),
     ),
     h("div", { id: "form-msg", style: "margin-top:14px" }),
-  );
-
-  const leftCol = h(
-    "section",
-    {},
-    h(
-      "div",
-      { class: "page-header" },
-      h("h1", {}, "Avaliar um sinistro"),
-      h(
-        "p",
-        { class: "page-subtitle" },
-        "Insira o relato do segurado e o processo SUSEP para analisar a compatibilidade com as condições gerais, ou selecione um exemplo pronto ao lado.",
-      ),
-    ),
-    formCard,
   );
 
   const exampleList = h(
     "div",
     { class: "example-list" },
-    h("div", { class: "loading-state", style: "padding:16px" }, h("span", { class: "spinner" }), "Carregando exemplos…"),
+    h(
+      "div",
+      { class: "loading-state", style: "padding:18px 20px" },
+      h("span", { class: "spinner" }),
+      "Carregando exemplos…",
+    ),
   );
 
   const rightCol = h(
@@ -647,7 +846,7 @@ async function viewIntake() {
     exampleList,
   );
 
-  wrap.append(h("div", { class: "intake-grid" }, leftCol, rightCol));
+  wrap.append(pageHeader, h("div", { class: "intake-grid" }, formCard, rightCol));
 
   let selectedExampleEl = null;
 
@@ -656,7 +855,11 @@ async function viewIntake() {
     exampleList.replaceChildren(...examples.map((ex) => exampleItem(ex)));
   } catch (err) {
     exampleList.replaceChildren(
-      h("div", { style: "padding:12px" }, banner("warn", `Não foi possível carregar os exemplos — ${errText(err)}`)),
+      h(
+        "div",
+        { style: "padding:16px 20px" },
+        banner("warn", `Não foi possível carregar os exemplos — ${errText(err)}`),
+      ),
     );
   }
 
@@ -678,7 +881,7 @@ async function viewIntake() {
           selectedExampleEl = item;
 
           formCard.classList.remove("card--flash");
-          void formCard.offsetWidth; // restart animation cleanly
+          void formCard.offsetWidth;
           formCard.classList.add("card--flash");
 
           toast("Exemplo preenchido no formulário");
@@ -770,7 +973,10 @@ async function viewAssessment(id) {
     } catch (err) {
       if (err.status === 404) {
         root.replaceChildren(
-          breadcrumb([{ label: "← Voltar ao histórico", href: "#/history" }, { label: shortId(id) }]),
+          breadcrumb([
+            { label: "← Voltar ao histórico", href: "#/history" },
+            { label: shortId(id) },
+          ]),
           banner("error", "Nenhuma avaliação encontrada com este identificador."),
         );
         return;
@@ -819,93 +1025,251 @@ async function viewAssessment(id) {
   tick();
 }
 
-function stepState(stage, seen, next, status) {
-  const done = stage.nodes.some((n) => seen.includes(n));
-  const active = stage.nodes.some((n) => next.includes(n));
-  const passedClarification = POST_CLARIFICATION_NODES.some(
-    (n) => seen.includes(n) || next.includes(n),
-  );
+// Compute live state for every node in the faithful LangGraph topology (Move 2)
+function computeTopologyStates(a, progress) {
+  const seen = (progress && progress.nodes_seen) || [];
+  const next = (progress && progress.next_nodes) || [];
+  const hasAny = (list, nodes) => nodes.some((n) => list.includes(n));
+  const atReview = a.status === "awaiting_review";
 
-  if (stage.conditional) {
-    if (active) return "active";
-    if (done) return "done";
-    if (passedClarification || status === "awaiting_review") return "skipped";
-    return "pending";
+  if (!progress || !progress.available || !progress.started) {
+    return {
+      intake: a.status === "running" ? "active" : "pending",
+      clarification: "pending",
+      retrieval: "pending",
+      compatibility: "pending",
+      consistency: "pending",
+      injection_scan: "pending",
+      recommendation: "pending",
+      review: "pending",
+    };
   }
-  if (status === "awaiting_review" && stage.key !== "review") return "done";
-  if (done && !active) return "done";
-  if (active) return "active";
-  return "pending";
+
+  const passedClarification = hasAny(seen, POST_CLARIFICATION_NODES) || hasAny(next, POST_CLARIFICATION_NODES);
+  const passedRetrieval = hasAny(seen, POST_RETRIEVAL_NODES) || hasAny(next, POST_RETRIEVAL_NODES);
+  const passedParallel = hasAny(seen, POST_PARALLEL_NODES) || hasAny(next, POST_PARALLEL_NODES);
+
+  const intake =
+    atReview || seen.includes("intake") || passedClarification
+      ? "done"
+      : next.includes("intake")
+        ? "active"
+        : "pending";
+
+  let clarification = "pending";
+  if (hasAny(next, ["clarification", "clarification_exhausted"])) {
+    clarification = "active";
+  } else if (hasAny(seen, ["clarification", "clarification_exhausted"])) {
+    clarification = "done";
+  } else if (passedClarification || atReview) {
+    clarification = "skipped";
+  }
+
+  const retrieval = seen.includes("retrieval")
+    ? "done"
+    : next.includes("retrieval")
+      ? "active"
+      : passedRetrieval || atReview
+        ? "skipped"
+        : "pending";
+
+  const compatibility = seen.includes("compatibility")
+    ? "done"
+    : next.includes("compatibility")
+      ? "active"
+      : passedParallel || atReview
+        ? "skipped"
+        : "pending";
+
+  const consistency = seen.includes("consistency")
+    ? "done"
+    : next.includes("consistency")
+      ? "active"
+      : passedParallel || atReview
+        ? "skipped"
+        : "pending";
+
+  const injection_scan = seen.includes("injection_scan")
+    ? "done"
+    : next.includes("injection_scan")
+      ? "active"
+      : passedParallel || atReview
+        ? "skipped"
+        : "pending";
+
+  const recommendation =
+    atReview || seen.includes("recommendation") || seen.includes("human_review") || next.includes("human_review")
+      ? "done"
+      : next.includes("recommendation")
+        ? "active"
+        : "pending";
+
+  const review = seen.includes("human_review")
+    ? "done"
+    : atReview || next.includes("human_review")
+      ? "active"
+      : "pending";
+
+  return {
+    intake,
+    clarification,
+    retrieval,
+    compatibility,
+    consistency,
+    injection_scan,
+    recommendation,
+    review,
+  };
+}
+
+function activeStageDescription(a, progress, states) {
+  if (progress && !progress.available) {
+    return "Acompanhamento detalhado do checkpoint indisponível — aguardando conclusão da análise.";
+  }
+  if (!progress || !progress.started) {
+    return a.status === "pending"
+      ? "Na fila — aguardando o worker iniciar o pipeline no LangGraph…"
+      : "Extraindo entidades do relato e verificando informações essenciais…";
+  }
+  if (states.intake === "active") {
+    return "Extraindo entidades do relato e verificando informações essenciais…";
+  }
+  if (states.clarification === "active") {
+    return "Informações pendentes detectadas — executando ciclo de esclarecimento…";
+  }
+  if (states.retrieval === "active") {
+    return "Executando Hybrid RAG (BM25 + vetorial) e reranking de cláusulas na base SUSEP…";
+  }
+  if (states.compatibility === "active" && states.consistency === "active") {
+    return "Executando fan-out paralelo: compatibilidade contratual e consistência narrativa…";
+  }
+  if (states.compatibility === "active") {
+    return states.consistency === "done"
+      ? "Concluindo análise de compatibilidade com as cláusulas recuperadas (consistência finalizada)…"
+      : "Avaliando compatibilidade do relato frente às cláusulas recuperadas…";
+  }
+  if (states.consistency === "active") {
+    return states.compatibility === "done"
+      ? "Concluindo checks de consistência (compatibilidade finalizada)…"
+      : "Executando checks determinísticos e semânticos de consistência…";
+  }
+  if (states.injection_scan === "active") {
+    return "Executando prompt injection scan nas cláusulas e no relato…";
+  }
+  if (states.recommendation === "active") {
+    return "Consolidando parecer com grounding em cláusulas, citações e nível de confiança…";
+  }
+  if (states.review === "active") {
+    return "Preparando checkpoint HITL para revisão do analista…";
+  }
+  return "Executando pipeline de análise contratual…";
+}
+
+function renderNodeCircle(state, small = false) {
+  const iconSize = small ? 11 : 13;
+  const content =
+    state === "done"
+      ? iconCheck(iconSize)
+      : state === "skipped"
+        ? iconSkip(11)
+        : state === "active"
+          ? h("span", { class: small ? "step-dot step-dot--sm" : "step-dot" })
+          : null;
+  return h(
+    "div",
+    { class: small ? "step-node step-node--sm" : "step-node", "aria-hidden": "true" },
+    content,
+  );
+}
+
+function edgeState(toState) {
+  if (toState === "done" || toState === "skipped") return "done";
+  if (toState === "active") return "active";
+  return "";
 }
 
 function renderProgress(root, id, a, progress, startedAt) {
-  const seen = (progress && progress.nodes_seen) || [];
-  const next = (progress && progress.next_nodes) || [];
   const elapsed = Math.round((Date.now() - startedAt) / 1000);
   const over = Date.now() - startedAt > MAX_WAIT_MS;
   const local = getRecent(id);
+  const st = computeTopologyStates(a, progress);
 
-  const stepNodes = [];
-  let activeIdx = -1;
-  let lastResolvedIdx = -1;
+  const parallelAnyActive =
+    st.compatibility === "active" ||
+    st.consistency === "active" ||
+    st.injection_scan === "active";
+  const parallelAllDone = st.compatibility === "done" && st.consistency === "done";
+  const parallelGroupState = parallelAnyActive
+    ? "active"
+    : parallelAllDone
+      ? "done"
+      : "";
 
-  STAGES.forEach((stage, i) => {
-    const st = progress
-      ? stepState(stage, seen, next, a.status)
-      : a.status === "running"
-        ? stage.key === "intake"
-          ? "active"
-          : "pending"
-        : "pending";
+  const linearStep = (label, state) =>
+    h(
+      "div",
+      { class: `dag-step step--${state}` },
+      renderNodeCircle(state, false),
+      h("span", { class: "step-label" }, label),
+      state === "skipped" ? h("span", { class: "step-sub" }, "Pulado") : null,
+    );
 
-    if (st === "active" && activeIdx === -1) activeIdx = i;
-    if (st === "done" || st === "skipped") lastResolvedIdx = i;
+  const edgeEl = (toState) => {
+    const cls = edgeState(toState);
+    return h("div", {
+      class: `dag-edge${cls ? ` dag-edge--${cls}` : ""}`,
+      "aria-hidden": "true",
+    });
+  };
 
-    const circleContent =
-      st === "done"
-        ? iconCheck(14)
-        : st === "skipped"
-          ? iconSkip(12)
-          : st === "active"
-            ? h("span", {
-                style: "width:8px;height:8px;border-radius:9999px;background:#fff;display:block",
-              })
-            : null;
-
-    stepNodes.push(
+  const parallelFanOut = h(
+    "div",
+    { class: "dag-fanout-wrap", "aria-label": "Fan-out paralelo: Compatibilidade e Consistência" },
+    svgForkIn(parallelGroupState),
+    h(
+      "div",
+      {
+        class: `dag-parallel-box${parallelGroupState ? ` dag-parallel-box--${parallelGroupState}` : ""}`,
+      },
+      h("span", { class: "dag-parallel-tag" }, "FAN-OUT"),
       h(
         "div",
-        { class: `step step--${st}` },
-        h("div", { class: "step-node", "aria-hidden": "true" }, circleContent),
-        h("span", { class: "step-label" }, stage.label),
-        st === "skipped" ? h("span", { class: "step-sub" }, "Pulado") : null,
+        { class: `dag-branch step--${st.compatibility}` },
+        renderNodeCircle(st.compatibility, true),
+        h("span", { class: "step-label" }, "Compatibilidade"),
       ),
-    );
-  });
-
-  let fraction;
-  if (a.status === "awaiting_review") fraction = 1;
-  else if (activeIdx >= 0) fraction = activeIdx / (STAGES.length - 1);
-  else if (lastResolvedIdx >= 0) fraction = (lastResolvedIdx + 1) / (STAGES.length - 1);
-  else fraction = 0;
-  fraction = Math.max(0, Math.min(1, fraction));
-
-  const pipeline = h(
-    "div",
-    { class: "pipeline", style: `--progress:${fraction}` },
-    h("div", { class: "pipeline-track" }),
-    h("div", { class: "pipeline-fill" }),
-    h("div", { class: "pipeline-steps" }, ...stepNodes),
+      h(
+        "div",
+        { class: `dag-branch step--${st.consistency}` },
+        renderNodeCircle(st.consistency, true),
+        h("span", { class: "step-label" }, "Consistência"),
+      ),
+    ),
+    svgForkOut(edgeState(st.recommendation)),
   );
 
-  const clarNote =
-    progress && (seen.includes("clarification") || next.includes("clarification"))
-      ? h(
-          "p",
-          { class: "muted", style: "font-size:13px;margin:16px 0 0" },
-          "O sinistro possui informações pendentes — o ciclo de esclarecimento está em andamento.",
-        )
-      : null;
+  const dag = h(
+    "div",
+    { class: "pipeline-dag", role: "group", "aria-label": "Progresso do pipeline de avaliação" },
+    linearStep("Intake", st.intake),
+    edgeEl(st.clarification),
+    linearStep("Esclarecimento", st.clarification),
+    edgeEl(st.retrieval),
+    linearStep("Retrieval", st.retrieval),
+    edgeEl(parallelGroupState || "pending"),
+    parallelFanOut,
+    edgeEl(st.recommendation),
+    linearStep("Recomendação", st.recommendation),
+    edgeEl(st.review),
+    linearStep("Checkpoint HITL", st.review),
+  );
+
+  const stageDesc = h(
+    "div",
+    { class: "progress-stage-note" },
+    h("span", { class: "live-dot", "aria-hidden": "true" }),
+    h("span", {}, activeStageDescription(a, progress, st)),
+  );
 
   const mainCard = h(
     "div",
@@ -920,7 +1284,7 @@ function renderProgress(root, id, a, progress, startedAt) {
         h(
           "div",
           { class: "progress-meta" },
-          h("span", { class: "mono", style: "font-weight:600;color:var(--text)" }, a.claim_id),
+          h("span", { class: "mono-med", style: "color:var(--ink-primary)" }, a.claim_id),
           h("span", { class: `pill pill--${a.status}` }, statusText(a.status)),
           copyableId(id),
         ),
@@ -932,19 +1296,12 @@ function renderProgress(root, id, a, progress, startedAt) {
         `${elapsed}s decorridos`,
       ),
     ),
-    progress && !progress.available
-      ? h(
-          "p",
-          { class: "faint", style: "font-size:12.5px;margin:12px 0 0" },
-          "Acompanhamento em tempo real das etapas indisponível — aguardando conclusão da análise.",
-        )
-      : null,
-    pipeline,
-    clarNote,
+    dag,
+    stageDesc,
     over
       ? h(
           "div",
-          { style: "margin-top:16px" },
+          { style: "margin-top:14px" },
           banner(
             "warn",
             "Esta execução já passa de cinco minutos. O acompanhamento continua em intervalos maiores até a conclusão.",
@@ -961,7 +1318,7 @@ function renderProgress(root, id, a, progress, startedAt) {
         "div",
         { class: "row", style: "gap:8px;font-size:13px" },
         h("span", { class: "faint" }, "Processo SUSEP:"),
-        h("span", { class: "mono", style: "font-weight:600;color:var(--text)" }, local.policy_ref),
+        h("span", { class: "mono-med", style: "color:var(--ink-primary)" }, local.policy_ref),
       ),
     );
   }
@@ -982,7 +1339,7 @@ function renderProgress(root, id, a, progress, startedAt) {
         h(
           "p",
           { class: "muted", style: "margin:0;font-size:13px" },
-          "O pipeline extrai entidades do relato, consulta as cláusulas registradas na SUSEP, verifica consistência e prepara o parecer fundamentado para revisão humana.",
+          "O pipeline extrai entidades do relato, faz retrieval das cláusulas na base SUSEP, avalia compatibilidade e consistência em fan-out paralelo e consolida o parecer para o checkpoint HITL.",
         ),
       );
 
@@ -1016,7 +1373,7 @@ function renderFailed(root, id, a) {
         h(
           "div",
           { class: "progress-meta", style: "margin-bottom:14px" },
-          h("span", { class: "mono", style: "font-weight:600;color:var(--text)" }, a.claim_id),
+          h("span", { class: "mono-med", style: "color:var(--ink-primary)" }, a.claim_id),
           copyableId(id),
           h("span", { class: "mono" }, formatDateTime(a.created_at)),
         ),
@@ -1024,7 +1381,7 @@ function renderFailed(root, id, a) {
         h(
           "p",
           { class: "muted", style: "font-size:13px" },
-          "Falhas pontuais podem ocorrer quando o modelo rápido retorna uma saída estruturada vazia na etapa de entrada. Executar novamente costuma concluir normalmente.",
+          "Falhas pontuais podem ocorrer quando o modelo rápido retorna uma saída estruturada vazia na etapa de Intake. Executar novamente costuma concluir normalmente.",
         ),
         h(
           "div",
@@ -1049,7 +1406,40 @@ async function renderAssessmentDetail(root, id, a) {
     local?.policy_ref ||
     null;
 
-  // --- Left Column (~64%): Analysis, Evidence & Collapsible Audit ----------
+  // Build citations first so prose chips can jump directly to citation cards
+  const { card: citationsSection, elementMap: citationElements } = citationsCard(
+    a.citations,
+    ctxById,
+  );
+
+  function scrollToCitation(clauseId) {
+    let target = citationElements.get(clauseId);
+    if (!target) {
+      // Fallback: match by suffix if a slightly abbreviated slug was emitted
+      for (const [key, el] of citationElements.entries()) {
+        if (key.endsWith(clauseId) || clauseId.endsWith(key)) {
+          target = el;
+          break;
+        }
+      }
+    }
+    if (!target) {
+      toast(`Cláusula ${formatClauseChipLabel(clauseId)} não encontrada nas citações.`);
+      return;
+    }
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.remove("citation--highlight");
+    void target.offsetWidth;
+    target.classList.add("citation--highlight");
+  }
+
+  const proseChipOpts = {
+    citations: a.citations || [],
+    ctxById,
+    onSelectClause: scrollToCitation,
+  };
+
+  // --- Left Column (~65%): Analysis, Evidence & Collapsible Audit ----------
   const leftCol = h("div", { class: "detail-main" });
 
   // 1. Missing information (if any)
@@ -1075,17 +1465,25 @@ async function renderAssessmentDetail(root, id, a) {
     );
   }
 
-  // 2. Parecer card (Justificativa + Ação recomendada)
+  // 2. Parecer card (Justificativa with interactive § chips + Ação recomendada)
   leftCol.append(
     h(
       "div",
       { class: "card" },
       h("div", { class: "card-title-sm" }, "Parecer do sistema"),
       h("h3", { style: "margin-bottom:8px" }, "Justificativa"),
-      h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(a.reasoning)),
+      h(
+        "p",
+        { class: "prose", lang: "pt-BR" },
+        ...renderProseWithClauseChips(a.reasoning, proseChipOpts),
+      ),
       h("div", { class: "hr" }),
       h("h3", { style: "margin-bottom:8px" }, "Ação recomendada"),
-      h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(a.recommended_action)),
+      h(
+        "p",
+        { class: "prose", lang: "pt-BR" },
+        ...renderProseWithClauseChips(a.recommended_action, proseChipOpts),
+      ),
     ),
   );
 
@@ -1107,14 +1505,22 @@ async function renderAssessmentDetail(root, id, a) {
             h("span", { class: "mono faint", style: "font-size:12px" }, `Confiança ${pct(ed.confidence)}`),
           ),
         ),
-        h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(ed.reasoning)),
+        h(
+          "p",
+          { class: "prose", lang: "pt-BR" },
+          ...renderProseWithClauseChips(ed.reasoning, proseChipOpts),
+        ),
         ed.recommended_action
           ? h(
               "div",
               {},
               h("div", { class: "hr" }),
               h("div", { class: "card-title-sm" }, "Ação recomendada (revisada)"),
-              h("p", { class: "prose", lang: "pt-BR" }, sanitizeProse(ed.recommended_action)),
+              h(
+                "p",
+                { class: "prose", lang: "pt-BR" },
+                ...renderProseWithClauseChips(ed.recommended_action, proseChipOpts),
+              ),
             )
           : null,
       ),
@@ -1150,8 +1556,8 @@ async function renderAssessmentDetail(root, id, a) {
     );
   }
 
-  // 5. Citations
-  leftCol.append(citationsCard(a.citations, ctxById));
+  // 5. Citations (grouped document header + clean cards)
+  leftCol.append(citationsSection);
 
   // 6. Collapsible Audit Trail (on decided runs)
   if (a.status === "decided") {
@@ -1160,7 +1566,7 @@ async function renderAssessmentDetail(root, id, a) {
     loadAuditAccordion(auditHost, id);
   }
 
-  // --- Right Column (~36%, sticky): Verdict Summary & Human Action ---------
+  // --- Right Column (~35%, sticky): Verdict Summary & Human Action ---------
   const rightCol = h(
     "aside",
     { class: "detail-rail" },
@@ -1211,7 +1617,7 @@ function verdictSummaryCard(id, a, susepProcess) {
     h(
       "div",
       { class: "meta-item" },
-      h("span", { class: "meta-key" }, "Situação"),
+      h("span", { class: "meta-key" }, "Status"),
       h("span", { class: `pill pill--${a.status}` }, statusText(a.status)),
     ),
     h(
@@ -1234,7 +1640,7 @@ function verdictSummaryCard(id, a, susepProcess) {
         "span",
         { class: `pill pill--${a.is_grounded ? "compatible" : "neutral"}` },
         a.is_grounded ? iconCheck(12) : null,
-        a.is_grounded ? "Fundamentado" : "Sem citações",
+        a.is_grounded ? "Com grounding" : "Sem grounding",
       ),
     ),
     h(
@@ -1259,28 +1665,83 @@ function verdictSummaryCard(id, a, susepProcess) {
   );
 }
 
+// Clean pill with thin horizontal bar (handles 0..1 score & co-retrieval)
 function relevanceIndicator(c) {
   if (c.retrieval_source === "exclusion_co_retrieval") {
-    return h("span", { class: "pill pill--clause-exclusion" }, "Exclusão co-recuperada");
+    return h(
+      "span",
+      {
+        class: "pill pill--clause-exclusion",
+        title: "Cláusula de exclusão vinculada por co-retrieval (sem score de rerank)",
+      },
+      "Exclusão (co-retrieval)",
+    );
   }
   if (c.relevance_score == null) {
-    return h("span", { class: "relevance-pill" }, "Relevância —");
+    return h("span", { class: "relevance-pill" }, "Score —");
   }
-  const p = Math.round(c.relevance_score * 100);
+  const raw = Number(c.relevance_score);
+  const p = Number.isFinite(raw) ? Math.max(0, Math.min(100, Math.round(raw * 100))) : 0;
   return h(
     "span",
     { class: "relevance-pill", title: `Score de relevância: ${p}%` },
-    h("span", {
-      class: "relevance-ring",
-      style: `background:conic-gradient(var(--accent) ${p}%, var(--border) 0)`,
-    }),
-    h("span", {}, "Relevância"),
+    h("span", {}, "Score"),
+    h(
+      "span",
+      { class: "relevance-bar", "aria-hidden": "true" },
+      h("span", { class: "relevance-bar-fill", style: `width:${p}%` }),
+    ),
     h("span", { class: "relevance-score" }, `${p}%`),
   );
 }
 
+function docHeaderDescriptor(c, ctx) {
+  if (ctx) {
+    return {
+      key: `ctx:${ctx.insurer}|${ctx.product_line}|${ctx.susep_process}|${ctx.filing_year}`,
+      insurer: ctx.insurer,
+      productLine: ctx.product_line,
+      susep: ctx.susep_process,
+      year: ctx.filing_year,
+    };
+  }
+  return {
+    key: `raw:${c.susep_process}|${c.document_id}`,
+    insurer: null,
+    productLine: null,
+    susep: c.susep_process,
+    docId: c.document_id,
+  };
+}
+
+function renderGroupedDocBanner(desc) {
+  if (desc.insurer) {
+    return h(
+      "div",
+      { class: "citations-doc-header" },
+      h("strong", {}, desc.insurer),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", {}, desc.productLine),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", { class: "mono" }, `SUSEP ${desc.susep}`),
+      h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+      h("span", { class: "mono" }, desc.year),
+    );
+  }
+  return h(
+    "div",
+    { class: "citations-doc-header" },
+    h("span", { class: "mono" }, `SUSEP ${desc.susep}`),
+    h("span", { class: "arch-sep", "aria-hidden": "true" }, "·"),
+    h("span", { class: "mono" }, `Documento ${desc.docId}`),
+  );
+}
+
 function citationsCard(citations, ctxById) {
-  const count = (citations || []).length;
+  const list = citations || [];
+  const count = list.length;
+  const elementMap = new Map();
+
   const card = h(
     "div",
     { class: "card" },
@@ -1295,40 +1756,25 @@ function citationsCard(citations, ctxById) {
         "Esta avaliação não citou nenhuma cláusula — o sistema absteve-se por falta de contexto suficiente.",
       ),
     );
-    return card;
+    return { card, elementMap };
   }
 
-  const indexMissing = citations.some((c) => !ctxById[c.clause_id]);
+  // Group repeated document metadata when all citations share the same filing
+  const descriptors = list.map((c) => docHeaderDescriptor(c, ctxById[c.clause_id]));
+  const allSameDoc = descriptors.every((d) => d.key === descriptors[0].key);
+  if (allSameDoc) {
+    card.append(renderGroupedDocBanner(descriptors[0]));
+  }
 
-  for (const c of citations) {
+  const indexMissing = list.some((c) => !ctxById[c.clause_id]);
+
+  for (const c of list) {
     const ctx = ctxById[c.clause_id];
     const pageSpan = ctx
       ? ctx.page_start === ctx.page_end
         ? `p. ${ctx.page_start}`
         : `pp. ${ctx.page_start}–${ctx.page_end}`
       : null;
-
-    const meta = ctx
-      ? h(
-          "div",
-          { class: "citation-meta" },
-          h("strong", {}, ctx.insurer),
-          ` · ${ctx.product_line} · `,
-          h("span", { class: "mono" }, `SUSEP ${ctx.susep_process}`),
-          ` · ${ctx.filing_year} · `,
-          h("span", { class: "mono" }, pageSpan),
-          h(
-            "span",
-            { class: "citation-clause-title", lang: "pt-BR" },
-            ctx.title || `Cláusula ${c.clause_id}`,
-          ),
-        )
-      : h(
-          "div",
-          { class: "citation-meta" },
-          h("span", { class: "mono" }, `SUSEP ${c.susep_process}`),
-          ` · documento ${c.document_id} · cláusula ${c.clause_id}`,
-        );
 
     const fullText = ctx ? ctx.text : c.excerpt;
     const shortExcerpt = truncate(c.excerpt, 240);
@@ -1343,28 +1789,67 @@ function citationsCard(citations, ctxById) {
       });
 
     const clauseTypeKey = CLAUSE_TYPE_LABEL[c.clause_type] ? c.clause_type : "other";
+    const sectionTag = formatClauseChipLabel(c.clause_id);
 
-    card.append(
+    // Per-card document metadata only shown when citations span multiple documents
+    const perCardDocMeta = !allSameDoc
+      ? ctx
+        ? h(
+            "div",
+            { class: "citation-meta" },
+            h("strong", {}, ctx.insurer),
+            ` · ${ctx.product_line} · `,
+            h("span", { class: "mono" }, `SUSEP ${ctx.susep_process}`),
+            ` · `,
+            h("span", { class: "mono" }, ctx.filing_year),
+          )
+        : h(
+            "div",
+            { class: "citation-meta" },
+            h("span", { class: "mono" }, `SUSEP ${c.susep_process}`),
+            ` · documento ${c.document_id}`,
+          )
+      : null;
+
+    const citationEl = h(
+      "div",
+      { class: "citation", dataset: { clauseId: c.clause_id } },
       h(
         "div",
-        { class: "citation" },
+        { class: "citation-top" },
         h(
           "div",
-          { class: "citation-top" },
+          { class: "citation-top-left" },
           h("span", { class: `pill pill--clause-${clauseTypeKey}` }, clauseTypeText(c.clause_type)),
-          relevanceIndicator(c),
+          h("span", { class: "citation-section-tag", title: c.clause_id }, sectionTag),
         ),
-        meta,
-        h("blockquote", { class: "excerpt", lang: "pt-BR", onclick: open }, shortExcerpt || "—"),
-        ctx || c.excerpt
-          ? h(
-              "button",
-              { type: "button", class: "link-btn", onclick: open },
-              "Ler cláusula completa →",
-            )
-          : null,
+        relevanceIndicator(c),
       ),
+      perCardDocMeta,
+      h(
+        "div",
+        { class: "citation-clause-row" },
+        h(
+          "span",
+          { class: "citation-clause-title", lang: "pt-BR" },
+          (ctx && ctx.title) || `Cláusula ${c.clause_id}`,
+        ),
+        pageSpan ? h("span", { class: "citation-page" }, pageSpan) : null,
+      ),
+      h("blockquote", { class: "excerpt", lang: "pt-BR", onclick: open }, shortExcerpt || "—"),
+      ctx || c.excerpt
+        ? h(
+            "button",
+            { type: "button", class: "link-btn", onclick: open },
+            "Ler cláusula completa →",
+          )
+        : null,
     );
+
+    if (!elementMap.has(c.clause_id)) {
+      elementMap.set(c.clause_id, citationEl);
+    }
+    card.append(citationEl);
   }
 
   if (indexMissing) {
@@ -1377,7 +1862,7 @@ function citationsCard(citations, ctxById) {
     );
   }
 
-  return card;
+  return { card, elementMap };
 }
 
 // --- Human Checkpoint (Sticky Right Rail when awaiting_review) ------------
@@ -1389,11 +1874,11 @@ function checkpointCard(id, a) {
   const card = h(
     "div",
     { class: "card checkpoint-card" },
-    h("h3", {}, "Checkpoint humano"),
+    h("h3", {}, "Checkpoint HITL"),
     h(
       "p",
       { class: "checkpoint-sub" },
-      "A decisão do analista é registrada ao lado do parecer do sistema, preservando integralmente o histórico original.",
+      "Sua decisão é registrada ao lado do parecer do sistema, sem sobrescrevê-lo.",
     ),
     h(
       "div",
@@ -1439,7 +1924,7 @@ function checkpointCard(id, a) {
     msg.replaceChildren(
       h(
         "div",
-        { class: "row", style: "font-size:13px;color:var(--text-muted)" },
+        { class: "row", style: "font-size:13px;color:var(--ink-muted)" },
         h("span", { class: "spinner" }),
         "Registrando decisão…",
       ),
@@ -1555,12 +2040,7 @@ function checkpointCard(id, a) {
       field("Justificativa revisada", reasoning),
       field("Ação recomendada", action),
       field("Confiança (0 a 1)", conf),
-      h(
-        "div",
-        {},
-        h("label", {}, "Citações de suporte (mínimo 1)"),
-        citeWrap,
-      ),
+      h("div", {}, h("label", {}, "Citações de suporte (mínimo 1)"), citeWrap),
       h(
         "div",
         { class: "btn-row" },
@@ -1652,16 +2132,16 @@ function decisionSummaryCard(decision) {
   );
 }
 
-// --- Collapsible Audit Trail ----------------------------------------------
+// --- Collapsible Audit Trail (LangSmith-style with inline dark JSON) ------
 async function loadAuditAccordion(host, id) {
   const placeholder = h(
     "div",
     { class: "card card--subtle", style: "padding:14px 18px" },
     h(
       "div",
-      { class: "row", style: "font-size:13px;color:var(--text-faint)" },
+      { class: "row", style: "font-size:13px;color:var(--ink-muted)" },
       h("span", { class: "spinner" }),
-      "Carregando trilha de auditoria…",
+      "Carregando Audit Trail…",
     ),
   );
   host.replaceChildren(placeholder);
@@ -1689,8 +2169,8 @@ async function loadAuditAccordion(host, id) {
         h(
           "div",
           { class: "audit-summary-left" },
-          h("span", { class: "audit-summary-title" }, "Trilha de auditoria"),
-          h("span", { class: "audit-summary-meta mono" }, `· ${summaryParts.join(" · ")}`),
+          h("span", { class: "audit-summary-title" }, "Audit Trail"),
+          h("span", { class: "audit-summary-meta" }, `· ${summaryParts.join(" · ")}`),
         ),
         iconChevron(16),
       ),
@@ -1702,14 +2182,14 @@ async function loadAuditAccordion(host, id) {
           : h(
               "p",
               { class: "muted", style: "padding:16px 18px;margin:0;font-size:13px" },
-              "Nenhum evento de auditoria registrado para esta execução.",
+              "Nenhum evento registrado no Audit Trail para esta execução.",
             ),
       ),
     );
     host.replaceChildren(details);
   } catch (err) {
     host.replaceChildren(
-      banner("warn", `Não foi possível carregar a trilha de auditoria — ${errText(err)}`),
+      banner("warn", `Não foi possível carregar o Audit Trail — ${errText(err)}`),
     );
   }
 }
@@ -1724,7 +2204,7 @@ function auditTable(entries) {
       h(
         "tr",
         {},
-        ...["#", "Etapa / Ação", "Modelo / Tokens", "Conf.", "Detalhe", "Horário"].map((col) =>
+        ...["#", "Etapa / Ação", "Modelo / Tokens", "Conf.", "Payload", "Horário"].map((col) =>
           h("th", {}, col),
         ),
       ),
@@ -1734,37 +2214,59 @@ function auditTable(entries) {
   const tbody = h("tbody", {});
   for (const e of entries) {
     const isDecision = Boolean(e.action && e.action.startsWith("human_decision:"));
-    const tokenText =
-      e.total_tokens != null ? `${formatInt(e.total_tokens)} tokens` : null;
+    const tokenText = e.total_tokens != null ? `${formatInt(e.total_tokens)} tokens` : null;
     const tokenTitle =
       e.total_tokens != null
-        ? `Entrada: ${e.input_tokens ?? "—"} · Saída: ${e.output_tokens ?? "—"} · Total: ${e.total_tokens}`
+        ? `Input: ${e.input_tokens ?? "—"} · Output: ${e.output_tokens ?? "—"} · Total: ${e.total_tokens}`
         : "";
 
     const detailCell = h("td", { class: "cell-wrap" });
     if (e.node_input) {
-      detailCell.append(h("div", { class: "mono", style: "font-size:11.5px" }, e.node_input));
+      detailCell.append(h("div", { class: "mono", style: "font-size:11px" }, e.node_input));
     }
+
+    let jsonRow = null;
+    let payloadBtn = null;
+
     if (e.payload) {
-      detailCell.append(
+      const jsonText = JSON.stringify(e.payload, null, 2);
+      const nodeTitle = `${NODE_LABEL[e.node] || e.node} — ${actionText(e.action)}`;
+
+      const toggleJson = () => {
+        if (!jsonRow) return;
+        const willOpen = jsonRow.hidden;
+        jsonRow.hidden = !willOpen;
+        payloadBtn.classList.toggle("is-open", willOpen);
+        payloadBtn.textContent = willOpen ? "Ocultar JSON" : "Ver JSON";
+      };
+
+      payloadBtn = h(
+        "button",
+        {
+          type: "button",
+          class: "audit-payload-btn",
+          style: e.node_input ? "margin-top:6px" : "",
+          onclick: toggleJson,
+        },
+        "Ver JSON",
+      );
+      detailCell.append(payloadBtn);
+
+      jsonRow = h(
+        "tr",
+        { class: "audit-json-row", hidden: true },
         h(
-          "button",
-          {
-            type: "button",
-            class: "audit-payload-btn",
-            style: e.node_input ? "margin-top:6px" : "",
-            onclick: () =>
-              openModal({
-                title: `${NODE_LABEL[e.node] || e.node} — ${actionText(e.action)}`,
-                subtitle: `Etapa #${e.sequence} · ${formatDateTime(e.timestamp)}`,
-                text: JSON.stringify(e.payload, null, 2),
-                isJson: true,
-              }),
-          },
-          "Ver JSON",
+          "td",
+          { colspan: "6" },
+          darkJsonBlock({
+            label: `JSON · Etapa #${e.sequence} · ${nodeTitle}`,
+            jsonText,
+            onClose: toggleJson,
+          }),
         ),
       );
     }
+
     if (!e.node_input && !e.payload) {
       detailCell.textContent = "—";
     }
@@ -1804,6 +2306,8 @@ function auditTable(entries) {
         timeCell,
       ),
     );
+
+    if (jsonRow) tbody.append(jsonRow);
   }
   table.append(tbody);
   return h("div", { class: "audit-wrap" }, table);
